@@ -544,6 +544,13 @@ final class SileoInstallerViewController: UIViewController {
         prominent: false,
         action: #selector(packagesTapped)
     )
+    private lazy var shareLogButton: UIButton = makeInstallerButton(
+        title: "Поделиться логом",
+        symbol: "square.and.arrow.up",
+        tint: .secondaryLabel,
+        prominent: false,
+        action: #selector(shareInstallerLogTapped(_:))
+    )
 
     init(jailbreakManager: JailbreakManager) {
         self.jailbreakManager = jailbreakManager
@@ -658,6 +665,7 @@ final class SileoInstallerViewController: UIViewController {
         stackView.addArrangedSubview(infoCard)
         stackView.addArrangedSubview(stepsCard)
         stackView.addArrangedSubview(packagesButton)
+        stackView.addArrangedSubview(shareLogButton)
         stackView.addArrangedSubview(installButton)
         stackView.addArrangedSubview(resultLabel)
     }
@@ -737,6 +745,63 @@ final class SileoInstallerViewController: UIViewController {
 
     @objc private func packagesTapped() {
         navigationController?.pushViewController(SileoPackagesViewController(), animated: true)
+    }
+
+    /// Экспорт полного журнала установки Sileo (шаги, cdhash, trust cache,
+    /// респринг, запуск, ошибки) в Documents/RecPlayLogs/install-<дата-время>.txt
+    /// и системный лист «Поделиться».
+    @objc private func shareInstallerLogTapped(_ sender: UIButton) {
+        let lines = DiagnosticsManager.shared.getLogs().filter { line in
+            return line.contains("[Installer]") || line.contains("[TrustCache]")
+        }
+        guard !lines.isEmpty else {
+            let alert = UIAlertController(
+                title: "Журнал установки пуст",
+                message: "Запустите установку Sileo — шаги, cdhash, trust cache, респринг и запуск появятся в журнале и в файле Documents/RecPlayLogs.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            resultLabel.textColor = .systemOrange
+            resultLabel.text = "Не удалось получить каталог Documents для файла журнала."
+            return
+        }
+        let logsDir = docs.appendingPathComponent("RecPlayLogs", isDirectory: true)
+        let fileURL = logsDir.appendingPathComponent("install-\(Self.installLogTimestamp()).txt")
+        do {
+            try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            let header = "RecPlayJailbreak — журнал установки Sileo (\(Self.installLogDateText()))"
+            let body = header + "\n" + lines.joined(separator: "\n") + "\n"
+            try body.write(to: fileURL, atomically: true, encoding: .utf8)
+        } catch {
+            resultLabel.textColor = .systemOrange
+            resultLabel.text = "Не удалось сохранить журнал: \(error.localizedDescription)"
+            return
+        }
+        DiagnosticsManager.shared.log("[Installer] Журнал установки сохранён: \(fileURL.path)")
+        let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        // Обязательно для iPad (iPad16,1 — одна из целевых моделей Terminus).
+        activity.popoverPresentationController?.sourceView = sender
+        activity.popoverPresentationController?.sourceRect = sender.bounds
+        present(activity, animated: true)
+    }
+
+    private static func installLogTimestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
+        return formatter.string(from: Date())
+    }
+
+    private static func installLogDateText() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ru_RU")
+        formatter.dateFormat = "dd.MM.yyyy HH:mm:ss"
+        return formatter.string(from: Date())
     }
 
     @objc private func installTapped() {
