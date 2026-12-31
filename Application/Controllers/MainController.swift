@@ -537,6 +537,13 @@ final class SileoInstallerViewController: UIViewController {
         prominent: true,
         action: #selector(installTapped)
     )
+    private lazy var packagesButton: UIButton = makeInstallerButton(
+        title: "Пакеты",
+        symbol: "shippingbox",
+        tint: .systemTeal,
+        prominent: false,
+        action: #selector(packagesTapped)
+    )
 
     init(jailbreakManager: JailbreakManager) {
         self.jailbreakManager = jailbreakManager
@@ -650,6 +657,7 @@ final class SileoInstallerViewController: UIViewController {
 
         stackView.addArrangedSubview(infoCard)
         stackView.addArrangedSubview(stepsCard)
+        stackView.addArrangedSubview(packagesButton)
         stackView.addArrangedSubview(installButton)
         stackView.addArrangedSubview(resultLabel)
     }
@@ -725,6 +733,10 @@ final class SileoInstallerViewController: UIViewController {
 
     @objc private func closeTapped() {
         dismiss(animated: true)
+    }
+
+    @objc private func packagesTapped() {
+        navigationController?.pushViewController(SileoPackagesViewController(), animated: true)
     }
 
     @objc private func installTapped() {
@@ -1776,5 +1788,278 @@ final class StatusDashboardViewController: UIViewController {
                         slideText: slideText,
                         rows: rows,
                         reportText: reportLines.joined(separator: "\n"))
+    }
+}
+
+
+
+// MARK: - Packages View Controller
+// Экран «Пакеты» установщика Sileo: список установленных пакетов из базы dpkg
+// (/var/jb/var/lib/dpkg/status или Documents/jbroot/var/lib/dpkg/status),
+// поиск по имени и описанию, карточка пакета по нажатию.
+
+final class SileoPackagesViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchResultsUpdating {
+    private let tableView = UITableView(frame: .zero, style: .insetGrouped)
+    private let sourceLabel = UILabel()
+    private let emptyLabel = UILabel()
+    private let searchController = UISearchController(searchResultsController: nil)
+
+    private var allPackages: [DebianPackageInfo] = []
+    private var filteredPackages: [DebianPackageInfo] = []
+    private var currentQuery = ""
+    private var databasePath: String?
+    private var loadError: String?
+    private var isLoading = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "Пакеты"
+        view.backgroundColor = .systemGroupedBackground
+
+        searchController.searchResultsUpdater = self
+        searchController.obscuresBackgroundDuringPresentation = false
+        searchController.searchBar.placeholder = "Поиск по имени и описанию"
+        navigationItem.searchController = searchController
+        navigationItem.hidesSearchBarWhenScrolling = false
+        definesPresentationContext = true
+
+        sourceLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        sourceLabel.textColor = .secondaryLabel
+        sourceLabel.numberOfLines = 0
+        sourceLabel.textAlignment = .center
+        sourceLabel.text = "Чтение базы dpkg…"
+        sourceLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.backgroundColor = .clear
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 64
+        tableView.translatesAutoresizingMaskIntoConstraints = false
+
+        emptyLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.numberOfLines = 0
+        emptyLabel.textAlignment = .center
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyLabel.isHidden = true
+
+        view.addSubview(sourceLabel)
+        view.addSubview(tableView)
+        view.addSubview(emptyLabel)
+
+        NSLayoutConstraint.activate([
+            sourceLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            sourceLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            sourceLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+
+            tableView.topAnchor.constraint(equalTo: sourceLabel.bottomAnchor, constant: 8),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            emptyLabel.centerYAnchor.constraint(equalTo: tableView.centerYAnchor, constant: -40),
+            emptyLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            emptyLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+        ])
+
+        loadPackages()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if !isLoading {
+            loadPackages()
+        }
+    }
+
+    // MARK: - Загрузка базы dpkg
+
+    private func loadPackages() {
+        guard !isLoading else { return }
+        isLoading = true
+        sourceLabel.text = "Чтение базы dpkg…"
+        sourceLabel.textColor = .secondaryLabel
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = DebianPackageStatusReader.readInstalledPackages()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isLoading = false
+                self.allPackages = result.packages
+                self.databasePath = result.databasePath
+                self.loadError = result.error
+                self.applyFilter()
+            }
+        }
+    }
+
+    private func applyFilter() {
+        let query = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if query.isEmpty {
+            filteredPackages = allPackages
+        } else {
+            filteredPackages = allPackages.filter { item in
+                item.package.lowercased().contains(query) ||
+                    item.description.lowercased().contains(query)
+            }
+        }
+        if let path = databasePath {
+            sourceLabel.text = "Установлено пакетов: \(allPackages.count) · база: \(path)"
+            sourceLabel.textColor = .secondaryLabel
+        } else if loadError != nil {
+            sourceLabel.text = "База dpkg недоступна"
+            sourceLabel.textColor = .secondaryLabel
+        } else {
+            sourceLabel.text = ""
+        }
+        if filteredPackages.isEmpty {
+            let message: String
+            if allPackages.isEmpty, let error = loadError {
+                message = error
+            } else if allPackages.isEmpty {
+                message = "В базе dpkg пока нет установленных пакетов."
+            } else {
+                message = "Ничего не найдено по запросу «\(currentQuery)»."
+            }
+            emptyLabel.text = message
+            emptyLabel.isHidden = false
+        } else {
+            emptyLabel.isHidden = true
+        }
+        tableView.reloadData()
+    }
+
+    // MARK: - UISearchResultsUpdating
+
+    func updateSearchResults(for searchController: UISearchController) {
+        currentQuery = searchController.searchBar.text ?? ""
+        applyFilter()
+    }
+
+    // MARK: - UITableViewDataSource / Delegate
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        return filteredPackages.count
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "PackageCell")
+            ?? UITableViewCell(style: .subtitle, reuseIdentifier: "PackageCell")
+        let item = filteredPackages[indexPath.row]
+        cell.textLabel?.text = "\(item.package) \(item.version)"
+        cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        cell.textLabel?.numberOfLines = 0
+        let summary = item.description.split(separator: "\n").first.map { String($0) } ?? item.description
+        cell.detailTextLabel?.text = summary
+        cell.detailTextLabel?.numberOfLines = 2
+        cell.detailTextLabel?.textColor = .secondaryLabel
+        let icon = UIImage(systemName: "shippingbox",
+                           withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold))
+        cell.imageView?.image = icon
+        cell.imageView?.tintColor = .systemTeal
+        cell.accessoryType = .disclosureIndicator
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        let item = filteredPackages[indexPath.row]
+        navigationController?.pushViewController(SileoPackageDetailViewController(packageInfo: item), animated: true)
+    }
+}
+
+// MARK: - Package Detail View Controller
+// Карточка установленного пакета: Package, Version, Architecture, Maintainer,
+// Description, Status — значения из базы dpkg, без выдуманных полей.
+
+final class SileoPackageDetailViewController: UIViewController {
+    private let packageInfo: DebianPackageInfo
+
+    init(packageInfo: DebianPackageInfo) {
+        self.packageInfo = packageInfo
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        self.packageInfo = DebianPackageInfo(package: "", version: "", architecture: "",
+                                             maintainer: "", description: "", status: "")
+        super.init(coder: coder)
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = packageInfo.package
+        view.backgroundColor = .systemBackground
+
+        let scrollView = UIScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
+
+        let card = GlassCardView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(card)
+
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            card.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
+            card.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
+            card.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
+            card.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
+        ])
+
+        let caption = UILabel()
+        caption.font = .systemFont(ofSize: 11, weight: .semibold)
+        caption.textColor = .secondaryLabel
+        caption.text = "ПАКЕТ"
+
+        let fields: [(String, String)] = [
+            ("Package", packageInfo.package),
+            ("Version", packageInfo.version),
+            ("Architecture", packageInfo.architecture),
+            ("Maintainer", packageInfo.maintainer),
+            ("Description", packageInfo.description),
+            ("Status", packageInfo.status),
+        ]
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(caption)
+
+        for (name, value) in fields {
+            let nameLabel = UILabel()
+            nameLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+            nameLabel.textColor = .secondaryLabel
+            nameLabel.text = name.uppercased()
+
+            let valueLabel = UILabel()
+            if name == "Description" {
+                valueLabel.font = .systemFont(ofSize: 13, weight: .regular)
+            } else {
+                valueLabel.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+            }
+            valueLabel.textColor = .label
+            valueLabel.numberOfLines = 0
+            valueLabel.text = value
+
+            let fieldStack = UIStackView(arrangedSubviews: [nameLabel, valueLabel])
+            fieldStack.axis = .vertical
+            fieldStack.spacing = 3
+            stack.addArrangedSubview(fieldStack)
+        }
+
+        card.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.contentView.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor, constant: -18),
+            stack.bottomAnchor.constraint(equalTo: card.contentView.bottomAnchor, constant: -16),
+        ])
     }
 }

@@ -2193,3 +2193,113 @@ extension SileoInstaller {
         return result
     }
 }
+
+
+
+// MARK: - База dpkg (список установленных пакетов)
+
+/// Запись установленного пакета из базы dpkg (/var/jb/var/lib/dpkg/status).
+struct DebianPackageInfo {
+    let package: String
+    let version: String
+    let architecture: String
+    let maintainer: String
+    let description: String
+    let status: String
+}
+
+/// Чтение и разбор текстовой базы dpkg: stanzas «Key: Value» с продолжениями
+/// строк (dpkg/status). Показывает только реальные записи; если базы нет или
+/// она не читается, возвращает честное сообщение об ошибке.
+enum DebianPackageStatusReader {
+    struct ReadResult {
+        let packages: [DebianPackageInfo]
+        let databasePath: String?
+        let error: String?
+    }
+
+    /// Ищет базу dpkg в /var/jb, затем в резервном Documents/jbroot.
+    static func readInstalledPackages() -> ReadResult {
+        let fm = FileManager.default
+        var readErrors: [String] = []
+        for root in [SileoInstaller.installRoot, SileoInstaller.fallbackInstallRoot.path] {
+            let path = root + "/var/lib/dpkg/status"
+            guard fm.fileExists(atPath: path) else { continue }
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let text = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1)
+                guard let content = text else {
+                    return ReadResult(packages: [], databasePath: path,
+                                      error: "Файл базы dpkg не читается как текст: \(path)")
+                }
+                let packages = parse(content)
+                return ReadResult(packages: packages, databasePath: path, error: nil)
+            } catch {
+                readErrors.append("\(path): \(error.localizedDescription)")
+            }
+        }
+        if !readErrors.isEmpty {
+            let reason = readErrors.joined(separator: "; ")
+            return ReadResult(packages: [], databasePath: nil,
+                              error: "Ошибка чтения базы dpkg: \(reason)")
+        }
+        let expected = SileoInstaller.installRoot + "/var/lib/dpkg/status"
+        return ReadResult(packages: [], databasePath: nil,
+                          error: "База dpkg ещё не создана: \(expected) не найден. Установите Procursus bootstrap и Sileo.")
+    }
+
+    /// Разбирает текст dpkg/status в список установленных пакетов.
+    static func parse(_ text: String) -> [DebianPackageInfo] {
+        var result: [DebianPackageInfo] = []
+        var fields: [String: String] = [:]
+        var lastKey: String?
+
+        func finishStanza() {
+            defer {
+                fields = [:]
+                lastKey = nil
+            }
+            guard let package = fields["Package"], !package.isEmpty else { return }
+            let status = fields["Status"] ?? ""
+            if !status.isEmpty, !status.contains("installed") { return }
+            result.append(DebianPackageInfo(
+                package: package,
+                version: fields["Version"] ?? "—",
+                architecture: fields["Architecture"] ?? "—",
+                maintainer: fields["Maintainer"] ?? "—",
+                description: fields["Description"] ?? "—",
+                status: status.isEmpty ? "—" : status
+            ))
+        }
+
+        for rawLine in text.components(separatedBy: "\n") {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+            if line.isEmpty {
+                finishStanza()
+                continue
+            }
+            if line.hasPrefix(" ") || line.hasPrefix("\t") {
+                guard let key = lastKey else { continue }
+                let continuation = String(line.drop { $0 == " " || $0 == "\t" })
+                let existing = fields[key] ?? ""
+                if key == "Description" {
+                    fields[key] = existing.isEmpty ? continuation : existing + "\n" + continuation
+                } else {
+                    fields[key] = existing.isEmpty ? continuation : existing + " " + continuation
+                }
+                continue
+            }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            var value = String(line[line.index(after: colon)...])
+            if value.hasPrefix(" ") { value.removeFirst() }
+            fields[key] = value
+            lastKey = key
+        }
+        finishStanza()
+
+        result.sort { $0.package.lowercased() < $1.package.lowercased() }
+        return result
+    }
+}
