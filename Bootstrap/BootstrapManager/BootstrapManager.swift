@@ -757,10 +757,23 @@ final class SileoInstaller {
     // MARK: Procursus bootstrap (dpkg, apt, coreutils)
 
     /// Установлен ли rootless Procursus bootstrap в /var/jb: есть dpkg и apt-get.
+    /// После перезагрузки sandbox приложения не видит /var/jb, пока Terminus не
+    /// выдаст токены через RPKBeginRootFileWrite, поэтому при активной сессии
+    /// ядра доступ открывается перед проверкой.
     func isBootstrapInstalled() -> Bool {
+        _ = Self.ensureRootVisible()
         let fm = FileManager.default
         return fm.fileExists(atPath: "\(Self.installRoot)/usr/bin/dpkg")
             && fm.fileExists(atPath: "\(Self.installRoot)/usr/bin/apt-get")
+    }
+
+    /// Открывает sandbox-доступ к /var/jb через kernel R/W (если сессия Terminus
+    /// активна). Возвращает true, если доступ открыт или уже был открыт.
+    @discardableResult
+    static func ensureRootVisible() -> Bool {
+        guard RPJKrwIsReady() else { return false }
+        var error: NSString?
+        return RPKBeginRootFileWrite(&error)
     }
 
     /// Свободное место на томе для пути (по ближайшему существующему каталогу).
