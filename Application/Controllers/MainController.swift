@@ -42,11 +42,13 @@ final class MainController: UIViewController {
         prominent: true,
         action: #selector(stopTapped(_:))
     )
-    private lazy var sileoButton: UIButton = makeGlassButton(
-        title: "Установить Sileo",
-        symbol: "arrow.down.circle.fill",
-        tint: .systemTeal,
-        action: #selector(sileoInstallerTapped(_:))
+    private lazy var jailbreakButton: UIButton = makeGlassButton(
+        title: "Jailbreak",
+        subtitle: "Terminus · bootstrap · Sileo · trust cache",
+        symbol: "lock.open.fill",
+        tint: .systemGreen,
+        prominent: true,
+        action: #selector(jailbreakTapped(_:))
     )
     private lazy var statusButton: UIButton = makeGlassButton(
         title: "Состояние",
@@ -336,9 +338,9 @@ final class MainController: UIViewController {
 
         stackView.addArrangedSubview(deviceInfoCard)
         stackView.addArrangedSubview(statusView)
+        stackView.addArrangedSubview(jailbreakButton)
         stackView.addArrangedSubview(startButton)
         stackView.addArrangedSubview(stopButton)
-        stackView.addArrangedSubview(sileoButton)
         stackView.addArrangedSubview(statusButton)
         stackView.addArrangedSubview(diagnosticsRow)
         stackView.addArrangedSubview(logsRow)
@@ -432,8 +434,8 @@ final class MainController: UIViewController {
         }
     }
 
-    @objc private func sileoInstallerTapped(_ sender: UIButton) {
-        let controller = SileoInstallerViewController(jailbreakManager: jailbreakManager)
+    @objc private func jailbreakTapped(_ sender: UIButton) {
+        let controller = SileoInstallerViewController(jailbreakManager: jailbreakManager, autoStart: true)
         let navigation = UINavigationController(rootViewController: controller)
         present(navigation, animated: true)
     }
@@ -519,6 +521,9 @@ final class SileoInstallerViewController: UIViewController {
     private var statusLabels: [Int: UILabel] = [:]
     private var iconViews: [Int: UIImageView] = [:]
     private var isInstalling = false
+    private let autoStart: Bool
+    private var didAutoStart = false
+    private var kernelWaitTimer: Timer?
 
     private let resultLabel: UILabel = {
         let label = UILabel()
@@ -531,7 +536,7 @@ final class SileoInstallerViewController: UIViewController {
     }()
 
     private lazy var installButton: UIButton = makeInstallerButton(
-        title: "Установить Sileo",
+        title: "Jailbreak",
         symbol: "arrow.down.circle.fill",
         tint: .systemGreen,
         prominent: true,
@@ -552,19 +557,25 @@ final class SileoInstallerViewController: UIViewController {
         action: #selector(shareInstallerLogTapped(_:))
     )
 
-    init(jailbreakManager: JailbreakManager) {
+    init(jailbreakManager: JailbreakManager, autoStart: Bool = false) {
         self.jailbreakManager = jailbreakManager
+        self.autoStart = autoStart
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) {
         self.jailbreakManager = JailbreakManager()
+        self.autoStart = false
         super.init(coder: coder)
+    }
+
+    deinit {
+        kernelWaitTimer?.invalidate()
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Установщик Sileo"
+        title = "Jailbreak"
         view.backgroundColor = .systemBackground
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Закрыть", style: .plain,
                                                             target: self, action: #selector(closeTapped))
@@ -578,6 +589,50 @@ final class SileoInstallerViewController: UIViewController {
         if !isInstalling {
             refreshKernelStep()
             refreshTrustAndProcessStatus()
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if autoStart && !didAutoStart {
+            didAutoStart = true
+            automatedJailbreakStart()
+        }
+    }
+
+    /// Полная автоматизация кнопки Jailbreak: при необходимости сам запускает
+    /// Terminus (krw_init), затем сразу идёт bootstrap → Sileo → trust cache.
+    private func automatedJailbreakStart() {
+        guard !isInstalling else { return }
+        if jailbreakManager.backend.isKernelReady {
+            beginInstall()
+            return
+        }
+        if jailbreakManager.isBusy {
+            setStep(.kernel, state: .running, detail: "Terminus уже запускается — ждём завершения…")
+            DiagnosticsManager.shared.log("[Installer] Terminus уже запускается: ждём krw_init и продолжаем автоматически.")
+            waitForKernelThenInstall()
+            return
+        }
+        startKernelForInstall()
+    }
+
+    private func waitForKernelThenInstall() {
+        kernelWaitTimer?.invalidate()
+        kernelWaitTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard !self.jailbreakManager.isBusy else { return }
+            self.kernelWaitTimer?.invalidate()
+            self.kernelWaitTimer = nil
+            if self.jailbreakManager.backend.isKernelReady {
+                self.setStep(.kernel, state: .done, detail: "Kernel R/W активен")
+                self.beginInstall()
+            } else {
+                let reason = self.jailbreakManager.lastErrorMessage ?? "Неизвестная ошибка krw_init."
+                self.setStep(.kernel, state: .failed, detail: reason)
+                DiagnosticsManager.shared.log("[Installer] Terminus не запустился: \(reason)")
+                self.finish(success: false, note: "Terminus не запустился — установка в /var/jb невозможна. Причина: \(reason)")
+            }
         }
     }
 
@@ -1029,14 +1084,36 @@ final class SileoInstallerViewController: UIViewController {
                     let summary = parts.joined(separator: "; ")
                     self.setStep(.trustCache, state: .done, detail: summary)
                     DiagnosticsManager.shared.log("[Installer] Trust cache обновлён: \(summary).")
+                    self.promptRespringAfterSuccess()
                 } else {
                     let reason = report.error ?? "trust cache не обновлён"
                     self.setStep(.trustCache, state: .failed, detail: reason)
                     DiagnosticsManager.shared.log("[Installer] Trust cache не обновлён: \(reason)")
+                    self.startRespring()
                 }
-                self.startRespring()
             }
         }
+    }
+
+    /// После успешной установки и джейлбрейка спрашивает, делать ли респринг;
+    /// кнопки выбора показываются внизу системного уведомления.
+    private func promptRespringAfterSuccess() {
+        let alert = UIAlertController(
+            title: "Готово",
+            message: "Джейлбрейк выполнен: Procursus bootstrap и Sileo установлены, trust cache обновлён. Сделать респринг SpringBoard?",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Сделать респринг", style: .default) { [weak self] _ in
+            self?.startRespring()
+        })
+        alert.addAction(UIAlertAction(title: "Позже", style: .cancel) { [weak self] _ in
+            guard let self = self else { return }
+            self.setStep(.respring, state: .idle, detail: "отложено — можно сделать позже")
+            self.setStep(.launch, state: .idle, detail: "запуск Sileo после респринга")
+            DiagnosticsManager.shared.log("[Installer] Респринг отложен пользователем.")
+            self.finish(success: true, note: "Готово: джейлбрейк и Sileo установлены. Респринг отложен — нажмите Jailbreak ещё раз или перезапустите SpringBoard позже.")
+        })
+        present(alert, animated: true)
     }
 
     private func startRespring() {
