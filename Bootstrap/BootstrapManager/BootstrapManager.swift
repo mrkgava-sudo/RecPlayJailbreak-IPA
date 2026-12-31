@@ -68,36 +68,38 @@ final class BootstrapManager {
             }
 
             // Создаём /var/jb тем же механизмом, что и установщик Sileo: сначала
-            // sandbox-escape через kernel R/W, затем резервно временный ucred launchd.
+            // временный ucred launchd (uid 0, одна проверяемая запись указателя),
+            // затем резервно sandbox-escape RPK* через kernel R/W.
             var rootWriteOpen = false
-            var rootWriteError: NSString?
-            if RPJKrwIsReady(), RPKBeginRootFileWrite(&rootWriteError) {
-                rootWriteOpen = true
-                let info = RPKRootFileWriteInfo()
-                if !info.isEmpty {
-                    DiagnosticsManager.shared.log("[Bootstrap] Доступ к \(self.jbRoot) открыт: \(info)")
-                }
-            } else if let reason = rootWriteError {
-                DiagnosticsManager.shared.log("[Bootstrap] Прямая запись в \(self.jbRoot) недоступна: \(reason)")
-            }
             var elevation: KernelPrivilegeEscalation.Session?
-            if !rootWriteOpen && RPJKrwIsReady() {
+            if RPJKrwIsReady() {
                 let (session, reason) = KernelPrivilegeEscalation.acquire()
                 if let session = session {
                     elevation = session
                     DiagnosticsManager.shared.log("[Bootstrap] Временный uid 0 через ucred \(session.donorName) (pid \(session.donorPID)).")
                 } else {
-                    DiagnosticsManager.shared.log("[Bootstrap] Повышение прав недоступно: \(reason ?? "неизвестная причина")")
+                    let why = reason ?? "неизвестная причина"
+                    DiagnosticsManager.shared.log("[Bootstrap] ucred недоступен: \(why); пробуем sandbox-escape.")
+                    var rootWriteError: NSString?
+                    if RPKBeginRootFileWrite(&rootWriteError) {
+                        rootWriteOpen = true
+                        let info = RPKRootFileWriteInfo()
+                        if !info.isEmpty {
+                            DiagnosticsManager.shared.log("[Bootstrap] Доступ к \(self.jbRoot) открыт: \(info)")
+                        }
+                    } else if let rootError = rootWriteError {
+                        DiagnosticsManager.shared.log("[Bootstrap] Прямая запись в \(self.jbRoot) недоступна: \(rootError)")
+                    }
                 }
             }
             defer {
-                if rootWriteOpen { RPKEndRootFileWrite() }
                 if let session = elevation {
                     let restored = KernelPrivilegeEscalation.release(session)
                     DiagnosticsManager.shared.log(restored
                         ? "[Bootstrap] Исходный ucred возвращён процессу."
                         : "[Bootstrap] ВНИМАНИЕ: не удалось вернуть исходный ucred.")
                 }
+                if rootWriteOpen { RPKEndRootFileWrite() }
             }
 
             do {
@@ -281,8 +283,8 @@ final class SileoInstaller {
             DispatchQueue.main.async { progress(value) }
         }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 300
+        configuration.timeoutIntervalForRequest = 120
+        configuration.timeoutIntervalForResource = 900
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         downloadSession = session
         downloadDelegate = delegate
@@ -315,7 +317,7 @@ final class SileoInstaller {
             }
         }
         var request = URLRequest(url: Self.sileoPackageURL)
-        request.timeoutInterval = 120
+        request.timeoutInterval = 300
         delegate.start(request: request, session: session)
     }
 
@@ -787,15 +789,29 @@ final class SileoInstaller {
 
     /// Скачивает официальный Procursus bootstrap (.tar.zst, apt.procurs.us),
     /// проверяет сигнатуру zstd и SHA-256 архива и сохраняет файл в рабочий каталог.
+    /// Длинные таймауты и до трёх попыток: на мобильной сети загрузка 20 МБ
+    /// может занимать несколько минут.
     func downloadBootstrap(progress: @escaping (Double) -> Void,
                            completion: @escaping (URL?, String?) -> Void) {
+        downloadBootstrapAttempt(1, maxAttempts: 3, progress: progress, completion: completion)
+    }
+
+    private func downloadBootstrapAttempt(_ attempt: Int, maxAttempts: Int,
+                                          progress: @escaping (Double) -> Void,
+                                          completion: @escaping (URL?, String?) -> Void) {
         let delegate = SileoDownloadDelegate()
+        var lastLoggedPercent = -1
         delegate.onProgress = { value in
             DispatchQueue.main.async { progress(value) }
+            let percent = Int(value * 100)
+            if percent >= lastLoggedPercent + 20 {
+                lastLoggedPercent = percent
+                DiagnosticsManager.shared.log("[Installer] bootstrap: загружено \(percent)%")
+            }
         }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 600
+        configuration.timeoutIntervalForRequest = 300
+        configuration.timeoutIntervalForResource = 1800
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         downloadSession = session
         downloadDelegate = delegate
@@ -805,7 +821,14 @@ final class SileoInstaller {
                 self.downloadSession = nil
                 self.downloadDelegate = nil
                 if let error = error {
-                    completion(nil, "Сеть (bootstrap): \(error.localizedDescription)")
+                    let reason = "Сеть (bootstrap): \(error.localizedDescription)"
+                    if attempt < maxAttempts {
+                        DiagnosticsManager.shared.log("[Installer] bootstrap: попытка \(attempt) не удалась: \(reason). Повтор…")
+                        self.downloadBootstrapAttempt(attempt + 1, maxAttempts: maxAttempts,
+                                                      progress: progress, completion: completion)
+                    } else {
+                        completion(nil, reason)
+                    }
                     return
                 }
                 guard let data = data, data.count > 8 else {
@@ -832,7 +855,7 @@ final class SileoInstaller {
             }
         }
         var request = URLRequest(url: Self.bootstrapURL)
-        request.timeoutInterval = 120
+        request.timeoutInterval = 600
         delegate.start(request: request, session: session)
     }
 
@@ -918,31 +941,41 @@ final class SileoInstaller {
         }
         progress(0.78)
 
-        // 4. Раскладка bootstrap: сначала sandbox-escape через kernel R/W (RPK*,
-        // как у установщика Sileo), затем резервно временный ucred launchd.
+        // 4. Раскладка bootstrap: сначала временный ucred launchd (uid 0, одна
+        // проверяемая запись указателя в proc_ro), затем резервно sandbox-escape
+        // через kernel R/W (RPK*). Так меньше рискованных записей в структуры ядра.
+        // Резервный путь вычисляем до смены uid: при uid 0 его нельзя пересчитывать.
+        let fallback = Self.fallbackInstallRoot
+        var elevation: KernelPrivilegeEscalation.Session?
         var rootWriteOpen = false
         var rootWriteError: NSString?
-        if RPJKrwIsReady(), RPKBeginRootFileWrite(&rootWriteError) {
-            rootWriteOpen = true
-            let info = RPKRootFileWriteInfo()
-            if !info.isEmpty {
-                log("bootstrap: доступ к /var/jb открыт: \(info)")
+        if RPJKrwIsReady() {
+            let (session, reason) = KernelPrivilegeEscalation.acquire()
+            if let session = session {
+                elevation = session
+                log("bootstrap: повышение прав через ucred \(session.donorName) (pid \(session.donorPID))")
+            } else {
+                let why = reason ?? "неизвестная причина"
+                log("bootstrap: ucred недоступен: \(why); пробуем sandbox-escape")
+                if RPKBeginRootFileWrite(&rootWriteError) {
+                    rootWriteOpen = true
+                    let info = RPKRootFileWriteInfo()
+                    if !info.isEmpty {
+                        log("bootstrap: доступ к /var/jb открыт: \(info)")
+                    }
+                } else if let rootReason = rootWriteError {
+                    log("bootstrap: прямая запись в /var/jb недоступна: \(rootReason)")
+                }
             }
-        } else if let reason = rootWriteError {
-            log("bootstrap: прямая запись в /var/jb недоступна: \(reason)")
         }
-        defer {
-            if rootWriteOpen {
-                RPKEndRootFileWrite()
-            }
-        }
-
-        var elevation: KernelPrivilegeEscalation.Session?
         defer {
             if let session = elevation {
                 let restored = KernelPrivilegeEscalation.release(session)
                 log(restored ? "bootstrap: исходный ucred возвращён"
                              : "bootstrap: ВНИМАНИЕ: ucred не возвращён: \(RPJKrwLastError())")
+            }
+            if rootWriteOpen {
+                RPKEndRootFileWrite()
             }
         }
         func acquireElevation() {
@@ -956,7 +989,7 @@ final class SileoInstaller {
                 log("bootstrap: повышение прав недоступно: \(why)")
             }
         }
-        if !rootWriteOpen {
+        if elevation == nil && !rootWriteOpen {
             acquireElevation()
         }
 
@@ -1045,7 +1078,6 @@ final class SileoInstaller {
             }
         }
 
-        let fallback = Self.fallbackInstallRoot
         log("bootstrap: используется резервный каталог \(fallback.path)")
         do {
             try fm.createDirectory(at: fallback, withIntermediateDirectories: true)
@@ -1157,34 +1189,41 @@ final class SileoInstaller {
         let fm = FileManager.default
         let systemRoot = URL(fileURLWithPath: Self.installRoot, isDirectory: true)
 
-        // Штатный путь iOS 27: sandbox-escape через Terminus (временное
-        // расширение своего tmp-каталога + токены для /private/var) и APFS
-        // fsnode для создания /var/jb. Права возвращаются в defer.
+        // Штатный путь iOS 27: временное повышение прав через ucred launchd
+        // (uid 0, одна проверяемая запись p_ucred в proc_ro), а если ucred
+        // недоступен — резервно sandbox-escape RPK* и APFS fsnode. Права
+        // возвращаются в defer. Резервный путь вычисляем до смены uid.
+        let fallback = Self.fallbackInstallRoot
+        var elevation: KernelPrivilegeEscalation.Session?
         var rootWriteOpen = false
         var rootWriteError: NSString?
-        if RPJKrwIsReady(), RPKBeginRootFileWrite(&rootWriteError) {
-            rootWriteOpen = true
-            let info = RPKRootFileWriteInfo()
-            if !info.isEmpty {
-                log("Доступ к /var/jb открыт: \(info)")
+        if RPJKrwIsReady() {
+            let (session, reason) = KernelPrivilegeEscalation.acquire()
+            if let session = session {
+                elevation = session
+                log("Повышение прав на время установки: ucred \(session.donorName) (uid \(session.donorUID)), pid \(session.donorPID)")
+            } else {
+                let why = reason ?? "неизвестная причина"
+                log("ucred недоступен: \(why); пробуем sandbox-escape через kernel R/W")
+                if RPKBeginRootFileWrite(&rootWriteError) {
+                    rootWriteOpen = true
+                    let info = RPKRootFileWriteInfo()
+                    if !info.isEmpty {
+                        log("Доступ к /var/jb открыт: \(info)")
+                    }
+                } else if let rootReason = rootWriteError {
+                    log("Прямая запись в /var/jb недоступна: \(rootReason)")
+                }
             }
-        } else if let reason = rootWriteError {
-            log("Прямая запись в /var/jb недоступна: \(reason)")
         }
-        defer {
-            if rootWriteOpen {
-                RPKEndRootFileWrite()
-            }
-        }
-
-        // Резервный путь: если sandbox-escape не сработал, пробуем временно
-        // взять ucred launchd (uid 0) на время раскладки файлов.
-        var elevation: KernelPrivilegeEscalation.Session?
         defer {
             if let session = elevation {
                 let restored = KernelPrivilegeEscalation.release(session)
                 log(restored ? "Исходный ucred возвращён процессу."
                              : "ВНИМАНИЕ: не удалось вернуть исходный ucred: \(RPJKrwLastError())")
+            }
+            if rootWriteOpen {
+                RPKEndRootFileWrite()
             }
         }
         func acquireElevation() {
@@ -1197,7 +1236,7 @@ final class SileoInstaller {
                 log("Повышение прав недоступно: \(reason ?? "неизвестная причина") — установка пойдёт от sandbox приложения")
             }
         }
-        if !rootWriteOpen {
+        if elevation == nil && !rootWriteOpen {
             acquireElevation()
         }
 
@@ -1245,7 +1284,6 @@ final class SileoInstaller {
         }
 
         // 2. Резервный каталог в контейнере приложения (Documents/jbroot).
-        let fallback = Self.fallbackInstallRoot
         log("Используется резервный каталог в контейнере приложения: \(fallback.path)")
         do {
             // Содержимое не удаляем: там может уже лежать Procursus bootstrap.

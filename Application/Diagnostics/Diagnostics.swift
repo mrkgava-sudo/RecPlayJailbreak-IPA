@@ -6,17 +6,49 @@ final class DiagnosticsManager {
     static let shared = DiagnosticsManager()
 
     private let lock = NSLock()
+    private let diskLock = NSLock()
     private var logs: [String] = []
     private let maxLogEntries = 5_000
     private var _onLog: ((String) -> Void)?
+    private let logsDirectory: URL?
+    private var liveLogHandle: FileHandle? = nil
     private lazy var formatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm:ss.SSS"
         return f
     }()
+    private lazy var fileFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
 
-    private init() {}
+    private init() {
+        let fm = FileManager.default
+        var directory: URL?
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let dir = docs.appendingPathComponent("RecPlayLogs", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let live = dir.appendingPathComponent("live.log")
+            let previous = dir.appendingPathComponent("previous.log")
+            // Журнал прошлого запуска сохраняется: после паники/перезагрузки его
+            // можно открыть в «Поделиться логом» и увидеть последние шаги установки.
+            if fm.fileExists(atPath: live.path) {
+                try? fm.removeItem(at: previous)
+                try? fm.moveItem(at: live, to: previous)
+            }
+            fm.createFile(atPath: live.path, contents: nil)
+            liveLogHandle = try? FileHandle(forWritingTo: live)
+            directory = dir
+        }
+        logsDirectory = directory
+    }
+
+    deinit {
+        try? liveLogHandle?.close()
+    }
 
     var onLog: ((String) -> Void)? {
         get {
@@ -41,7 +73,40 @@ final class DiagnosticsManager {
         let handler = _onLog
         lock.unlock()
 
+        appendToDisk(message: message)
         handler?(entry)
+    }
+
+    /// Пишет каждую строку в Documents/RecPlayLogs/live.log сразу, чтобы журнал
+    /// пережил паника ядра / перезагрузку устройства. Важные строки установки
+    /// дополнительно синхронизируются на диск (fsync).
+    private func appendToDisk(message: String) {
+        guard let handle = liveLogHandle else { return }
+        diskLock.lock()
+        defer { diskLock.unlock() }
+        let line = "[\(fileFormatter.string(from: Date()))] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let important = message.contains("[Installer]") || message.contains("[TrustCache]")
+            || message.contains("[Bootstrap]") || message.contains("[RecPlay]")
+            || message.contains("bootstrap") || message.contains("Sileo")
+        do {
+            try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+            if important {
+                try handle.synchronize()
+            }
+        } catch {
+            // Дисковая запись журнала не должна влиять на работу приложения.
+        }
+    }
+
+    /// Полный журнал предыдущего запуска (после перезагрузки/паники), если он есть.
+    func previousSessionLog() -> String? {
+        guard let dir = logsDirectory else { return nil }
+        let url = dir.appendingPathComponent("previous.log")
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
     }
 
     func getLogs() -> [String] {

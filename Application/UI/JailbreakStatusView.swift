@@ -78,7 +78,7 @@ final class JailbreakStatusView: GlassCardView {
                 titleColor: .systemGreen,
                 symbol: "checkmark.shield.fill",
                 tint: .systemGreen,
-                details: "iOS \(iOSVersion) (\(buildNumber))\nTerminus: примитив чтения/записи ядра работает\nRootless /var/jb и твики отдельно не установлены"
+                details: "iOS \(iOSVersion) (\(buildNumber))\nTerminus: примитив чтения/записи ядра работает\nProcursus bootstrap и Sileo ставятся кнопкой Jailbreak"
             )
         } else {
             let compat = compatibilityText ?? "Поддерживаемый диапазон: iOS 27.0–27.2.1"
@@ -87,7 +87,7 @@ final class JailbreakStatusView: GlassCardView {
                 titleColor: .systemOrange,
                 symbol: "shield.slash",
                 tint: .systemOrange,
-                details: "iOS \(iOSVersion) (\(buildNumber))\n\(compat)\nkrw_init запускается только по кнопке Start"
+                details: "iOS \(iOSVersion) (\(buildNumber))\n\(compat)\nkrw_init запускается кнопкой Jailbreak"
             )
         }
     }
