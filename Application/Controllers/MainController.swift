@@ -786,7 +786,6 @@ final class SileoInstallerViewController: UIViewController {
     }()
     private var stageRows: [Int: JailbreakStageRowView] = [:]
     private var currentRunningStage: Int?
-    private var stepDetails: [Int: String] = [:]
 
     private var isInstalling = false
     private let autoStart: Bool
@@ -856,8 +855,6 @@ final class SileoInstallerViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         if !isInstalling {
-            refreshKernelStep()
-            refreshTrustAndProcessStatus()
             updateInstallButtonTitle()
         }
     }
@@ -1056,7 +1053,6 @@ final class SileoInstallerViewController: UIViewController {
     private func setStep(_ stage: SileoInstallStage, state: StepState, detail: String? = nil) {
         let text = detail ?? defaultDetail(for: state)
         let raw = stage.rawValue
-        stepDetails[raw] = text
 
         switch state {
         case .idle:
@@ -1133,10 +1129,6 @@ final class SileoInstallerViewController: UIViewController {
     private func refreshKernelStep() {
         if jailbreakManager.backend.isKernelReady {
             setStep(.kernel, state: .done, detail: "Kernel R/W активен")
-        } else if jailbreakManager.isBusy {
-            setStep(.kernel, state: .running, detail: "Terminus запускается…")
-        } else {
-            setStep(.kernel, state: .idle, detail: "не запущена — нажмите Jailbreak")
         }
     }
 
@@ -1670,52 +1662,19 @@ final class SileoInstallerViewController: UIViewController {
         }
     }
 
-    /// Обновляет на экране статус доверия (по trust cache ядра) и состояние
-    /// процесса Sileo при каждом появлении экрана установщика.
-    private func refreshTrustAndProcessStatus() {
-        if let pid = ProcessInspector.runningProcess(named: "Sileo") {
-            setStep(.launch, state: .done, detail: "Sileo запущен (pid \(pid))")
-        } else if let detail = stepDetails[SileoInstallStage.launch.rawValue],
-                  detail.hasPrefix("Sileo запущен") {
-            setStep(.launch, state: .idle, detail: "процесс Sileo не запущен")
-        }
-        guard jailbreakManager.backend.isKernelReady else { return }
-        let sileoBinary = "\(SileoInstaller.installRoot)/Applications/Sileo.app/Sileo"
-        let dpkgBinary = "\(SileoInstaller.installRoot)/usr/bin/dpkg"
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: sileoBinary), fm.fileExists(atPath: dpkgBinary) else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let report = KernelTrustCache.checkTrust(binaries: [
-                (name: "Sileo", path: sileoBinary),
-                (name: "dpkg", path: dpkgBinary),
-            ])
-            DispatchQueue.main.async {
-                guard let self = self, !self.isInstalling else { return }
-                if report.success {
-                    let names = report.alreadyPresent.joined(separator: ", ")
-                    self.setStep(.trustCache, state: .done, detail: "доверены: \(names)")
-                } else if report.alreadyPresent.isEmpty {
-                    let reason = report.error ?? "trust cache не подтверждён"
-                    self.setStep(.trustCache, state: .failed, detail: reason)
-                } else {
-                    let names = report.alreadyPresent.joined(separator: ", ")
-                    self.setStep(.trustCache, state: .failed, detail: "доверены не все: \(names)")
-                }
-            }
-        }
-    }
-
     private func finish(success: Bool, note: String? = nil) {
         isInstalling = false
         installButton.isEnabled = true
         updateInstallButtonTitle()
         DiagnosticsUploader.upload(reason: success ? "install-finished" : "install-incomplete")
         if let note = note {
-            resultLabel.textColor = .systemOrange
+            resultLabel.textColor = UIColor(red: 0.55, green: 0.26, blue: 0.03, alpha: 1)
             resultLabel.text = note
             return
         }
-        resultLabel.textColor = success ? .systemGreen : .systemOrange
+        resultLabel.textColor = success
+            ? UIColor(red: 0.08, green: 0.42, blue: 0.22, alpha: 1)
+            : UIColor(red: 0.55, green: 0.26, blue: 0.03, alpha: 1)
         resultLabel.text = success
             ? "Готово: Sileo установлен в \(SileoInstaller.installRoot), trust cache обновлён, Sileo запущен."
             : "Установка не завершена — причина в шагах выше и в логе."
