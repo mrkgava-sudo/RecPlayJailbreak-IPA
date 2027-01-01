@@ -1716,6 +1716,13 @@ final class SileoInstaller {
                     fallbackReason = "Файлы скопированы (\(copied)), но Applications/Sileo.app не найден в \(systemRoot.path)"
                     break
                 } catch {
+                    let nsError = error as NSError
+                    if nsError.domain == "SileoInstaller", nsError.code == 14 {
+                        log("giveMeRoot: \(nsError.localizedDescription)")
+                        return InstallOutcome(success: false, installRoot: systemRoot.path,
+                                              usedFallback: false,
+                                              message: nsError.localizedDescription)
+                    }
                     let reason = Self.cleanError(error)
                     let hadElevation = elevation != nil
                     log("Запись в \(systemRoot.path) не удалась\(hadElevation ? " (uid 0)" : ""): \(reason)")
@@ -1784,14 +1791,23 @@ final class SileoInstaller {
         return fields.isEmpty ? nil : fields
     }
 
-    /// Регистрирует в /var/jb/var/lib/dpkg/status виртуальный пакет firmware
-    /// (его требует Sileo и многие rootless-пакеты) и сам org.coolstar.sileo,
-    /// чтобы dpkg и Sileo видели установленные зависимости:
+    /// Регистрирует в /var/jb/Library/dpkg/status (админ-каталог dpkg в Procursus
+    /// rootless) виртуальный пакет firmware (его требует Sileo и многие rootless-пакеты)
+    /// и сам org.coolstar.sileo, чтобы dpkg и Sileo видели установленные зависимости:
     /// coreutils, dpkg, apt, libzstd1 (они уже есть в Procursus bootstrap).
     private func registerDpkgEntries(root: URL, sileoControl: [String: String]?,
                                      log: (String) -> Void) throws {
         let fm = FileManager.default
-        let statusURL = root.appendingPathComponent("var/lib/dpkg/status")
+        let libraryURL = root.appendingPathComponent("Library/dpkg/status")
+        let legacyURL = root.appendingPathComponent("var/lib/dpkg/status")
+        let statusURL: URL
+        if fm.fileExists(atPath: libraryURL.path) {
+            statusURL = libraryURL
+        } else if fm.fileExists(atPath: legacyURL.path) {
+            statusURL = legacyURL
+        } else {
+            statusURL = libraryURL
+        }
         try fm.createDirectory(at: statusURL.deletingLastPathComponent(),
                                withIntermediateDirectories: true)
         var text = (try? String(contentsOf: statusURL, encoding: .utf8)) ?? ""
@@ -1893,6 +1909,7 @@ final class SileoInstaller {
                 "/usr/bin/dpkg",
                 "/usr/bin/apt-get",
                 "/usr/bin/apt",
+                "/Library/dpkg/status",
                 "/var/lib/dpkg/status",
                 "/usr",
                 "/bin",
@@ -2975,7 +2992,7 @@ extension SileoInstaller {
 
 // MARK: - База dpkg (список установленных пакетов)
 
-/// Запись установленного пакета из базы dpkg (/var/jb/var/lib/dpkg/status).
+/// Запись установленного пакета из базы dpkg (/var/jb/Library/dpkg/status).
 struct DebianPackageInfo {
     let package: String
     let version: String
@@ -3000,8 +3017,8 @@ enum DebianPackageStatusReader {
         let fm = FileManager.default
         var readErrors: [String] = []
         for root in [SileoInstaller.installRoot, SileoInstaller.fallbackInstallRoot.path] {
-            let path = root + "/var/lib/dpkg/status"
-            guard fm.fileExists(atPath: path) else { continue }
+            let candidates = [root + "/Library/dpkg/status", root + "/var/lib/dpkg/status"]
+            guard let path = candidates.first(where: { fm.fileExists(atPath: $0) }) else { continue }
             do {
                 let data = try Data(contentsOf: URL(fileURLWithPath: path))
                 let text = String(data: data, encoding: .utf8)
@@ -3021,7 +3038,7 @@ enum DebianPackageStatusReader {
             return ReadResult(packages: [], databasePath: nil,
                               error: "Ошибка чтения базы dpkg: \(reason)")
         }
-        let expected = SileoInstaller.installRoot + "/var/lib/dpkg/status"
+        let expected = SileoInstaller.installRoot + "/Library/dpkg/status"
         return ReadResult(packages: [], databasePath: nil,
                           error: "База dpkg ещё не создана: \(expected) не найден. Установите Procursus bootstrap и Sileo.")
     }
