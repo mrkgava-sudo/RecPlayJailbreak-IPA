@@ -991,8 +991,9 @@ final class SileoInstallerViewController: UIViewController {
             header.centerXAnchor.constraint(equalTo: scrollView.frameLayoutGuide.centerXAnchor),
 
             stageListView.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 26),
-            stageListView.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 20),
-            stageListView.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -20),
+            stageListView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 20),
+            stageListView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -20),
+            stageListView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -40),
             stageListView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
 
             resultLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
