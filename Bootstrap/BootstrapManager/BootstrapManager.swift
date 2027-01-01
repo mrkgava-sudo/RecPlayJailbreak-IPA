@@ -1481,6 +1481,11 @@ final class SileoInstaller {
                     let installedDpkg = systemRoot.appendingPathComponent("usr/bin/dpkg")
                     let installedApt = systemRoot.appendingPathComponent("usr/bin/apt-get")
                     if fm.fileExists(atPath: installedDpkg.path), fm.fileExists(atPath: installedApt.path) {
+                        do {
+                            try self.registerDpkgEntries(root: systemRoot, sileoControl: nil, log: log)
+                        } catch {
+                            return fail("dpkg status: \(Self.cleanError(error))")
+                        }
                         // Архив bootstrap остаётся в workDirectory: из него работает
                         // восстановление установки без повторной загрузки.
                         try? fm.removeItem(at: staging)
@@ -1569,6 +1574,7 @@ final class SileoInstaller {
         }
         let prefix = stagingDir.standardizedFileURL.path + "/"
         var copied = 0
+        var giveMeRootPath: String?
         while let src = enumerator.nextObject() as? URL {
             let srcPath = src.standardizedFileURL.path
             guard srcPath.hasPrefix(prefix) else { continue }
@@ -1589,16 +1595,28 @@ final class SileoInstaller {
             try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
             if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
             try fm.copyItem(at: src, to: dst)
+            if rel == "Applications/Sileo.app/giveMeRoot" {
+                giveMeRootPath = dst.path
+            }
             copied += 1
             if copied % 50 == 0 {
                 log("скопировано файлов Sileo: \(copied)…")
             }
         }
-        if setRootOwnership {
-            // Смена владельца через APFS fsnode (kernel R/W) отключена: запись в
-            // fsnode не нужна для запуска Sileo из /var/jb и исключает ещё одну
-            // рискованную запись в структуры ядра. Файлы остаются mobile.
-            log("Владелец файлов оставлен mobile: смена через APFS fsnode отключена")
+        if setRootOwnership, let giveMeRoot = giveMeRootPath {
+            // giveMeRoot должен быть root:wheel с setuid-битом (4755), иначе
+            // Sileo не сможет устанавливать пакеты через dpkg от root.
+            try fm.setAttributes([.posixPermissions: NSNumber(value: 0o4755)],
+                                 ofItemAtPath: giveMeRoot)
+            var ownerError: NSString?
+            if RPKSetFileOwner(giveMeRoot, 0, 0, &ownerError) {
+                log("giveMeRoot: владелец root:wheel, режим 4755")
+            } else {
+                let reason = ownerError.map { $0 as String } ?? "неизвестная ошибка"
+                throw NSError(domain: "SileoInstaller", code: 14,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                "не удалось выставить giveMeRoot root:wheel: \(reason)"])
+            }
         }
         log("скопировано файлов в \(targetRoot.path): \(copied)")
         return copied
@@ -1682,6 +1700,16 @@ final class SileoInstaller {
                                                  log: log)
                     let appInfo = systemRoot.appendingPathComponent("Applications/Sileo.app/Info.plist")
                     if fm.fileExists(atPath: appInfo.path) {
+                        let control = self.packageControlFromCachedDeb()
+                        do {
+                            try self.registerDpkgEntries(root: systemRoot, sileoControl: control, log: log)
+                        } catch {
+                            let reason = Self.cleanError(error)
+                            log("dpkg status Sileo: \(reason)")
+                            return InstallOutcome(success: false, installRoot: systemRoot.path,
+                                                  usedFallback: false,
+                                                  message: "Sileo скопирован, но зависимости не зарегистрированы: \(reason)")
+                        }
                         return InstallOutcome(success: true, installRoot: systemRoot.path,
                                               usedFallback: false, message: nil)
                     }
@@ -1736,6 +1764,90 @@ final class SileoInstaller {
                                   usedFallback: true,
                                   message: "\(prefix)резервный каталог: \(Self.cleanError(error))")
         }
+    }
+
+    // MARK: Зависимости Sileo и база dpkg
+
+    /// Читает DEBIAN/control из уже сохранённого официального .deb Sileo.
+    private func packageControlFromCachedDeb() -> [String: String]? {
+        let debURL = workDirectory.appendingPathComponent("sileo-\(Self.packageVersion).deb")
+        guard let data = try? Data(contentsOf: debURL),
+              let members = Self.arMembers(of: data),
+              let controlMember = members.first(where: { $0.name.hasPrefix("control.tar") }),
+              let controlTar = Self.decompressTarMember(name: controlMember.name,
+                                                        payload: controlMember.payload),
+              let controlData = Self.tarEntry(named: "control", in: controlTar),
+              let text = String(data: controlData, encoding: .utf8) else {
+            return nil
+        }
+        let fields = Self.parseControl(text)
+        return fields.isEmpty ? nil : fields
+    }
+
+    /// Регистрирует в /var/jb/var/lib/dpkg/status виртуальный пакет firmware
+    /// (его требует Sileo и многие rootless-пакеты) и сам org.coolstar.sileo,
+    /// чтобы dpkg и Sileo видели установленные зависимости:
+    /// coreutils, dpkg, apt, libzstd1 (они уже есть в Procursus bootstrap).
+    private func registerDpkgEntries(root: URL, sileoControl: [String: String]?,
+                                     log: (String) -> Void) throws {
+        let fm = FileManager.default
+        let statusURL = root.appendingPathComponent("var/lib/dpkg/status")
+        try fm.createDirectory(at: statusURL.deletingLastPathComponent(),
+                               withIntermediateDirectories: true)
+        var text = (try? String(contentsOf: statusURL, encoding: .utf8)) ?? ""
+
+        func hasPackage(_ name: String) -> Bool {
+            for line in text.split(separator: "\n") where String(line) == "Package: \(name)" {
+                return true
+            }
+            return false
+        }
+        func appendStanza(_ lines: [String]) {
+            if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
+            text += lines.joined(separator: "\n") + "\n\n"
+        }
+
+        var added: [String] = []
+        let required = ["coreutils", "dpkg", "apt", "libzstd1"]
+        let missingRequired = required.filter { !hasPackage($0) }
+        if !missingRequired.isEmpty {
+            log("dpkg status: ВНИМАНИЕ, в bootstrap нет записей: \(missingRequired.joined(separator: ", "))")
+        }
+        if !hasPackage("firmware") {
+            appendStanza([
+                "Package: firmware",
+                "Version: 16.0",
+                "Architecture: iphoneos-arm64",
+                "Maintainer: Procursus Team <support@procurs.us>",
+                "Essential: yes",
+                "Provides: firmware",
+                "Description: Virtual firmware package for rootless Procursus dependencies",
+                "Status: install ok installed",
+            ])
+            added.append("firmware 16.0")
+        }
+        if let control = sileoControl, !hasPackage(Self.packageIdentifier) {
+            var lines: [String] = []
+            for key in ["Package", "Version", "Architecture", "Maintainer", "Description", "Depends"] {
+                if let value = control[key], !value.isEmpty {
+                    lines.append("\(key): \(value)")
+                }
+            }
+            if !lines.contains(where: { $0.hasPrefix("Package:") }) {
+                lines.insert("Package: \(Self.packageIdentifier)", at: 0)
+            }
+            lines.append("Status: install ok installed")
+            appendStanza(lines)
+            added.append("\(Self.packageIdentifier) \(control["Version"] ?? Self.packageVersion)")
+        }
+        if added.isEmpty {
+            log("dpkg status: зависимости и Sileo уже зарегистрированы")
+            return
+        }
+        try text.write(to: statusURL, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o644)],
+                              ofItemAtPath: statusURL.path)
+        log("dpkg status: зарегистрированы зависимости — \(added.joined(separator: ", "))")
     }
 
     // MARK: Удаление джейлбрейка
