@@ -1984,9 +1984,17 @@ final class StatusDashboardViewController: UIViewController {
         prominent: false,
         action: #selector(copyTapped(_:))
     )
+    private lazy var shareButton: UIButton = makeDashboardButton(
+        title: "Поделиться отчётом",
+        symbol: "square.and.arrow.up",
+        tint: .systemBlue,
+        prominent: false,
+        action: #selector(shareTapped(_:))
+    )
 
     private var latestReport: String?
     private var isRefreshing = false
+    private var isSharingReport = false
 
     init(jailbreakManager: JailbreakManager) {
         self.jailbreakManager = jailbreakManager
@@ -2109,6 +2117,7 @@ final class StatusDashboardViewController: UIViewController {
         }
         stackView.addArrangedSubview(refreshButton)
         stackView.addArrangedSubview(copyButton)
+        stackView.addArrangedSubview(shareButton)
         stackView.addArrangedSubview(footerLabel)
     }
 
@@ -2175,6 +2184,64 @@ final class StatusDashboardViewController: UIViewController {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         footerLabel.text = "Отчёт скопирован в буфер."
         footerLabel.textColor = .systemGreen
+    }
+
+    /// Сохраняет полный снимок состояния в Documents/RecPlayLogs/state-<дата-время>.txt
+    /// и открывает системный лист «Поделиться».
+    @objc private func shareTapped(_ sender: UIButton) {
+        guard !isSharingReport else { return }
+        isSharingReport = true
+        shareButton.isEnabled = false
+        footerLabel.text = "Сбор отчёта о состоянии…"
+        footerLabel.textColor = .secondaryLabel
+        let manager = jailbreakManager
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = Self.buildFullReport(manager: manager)
+            let trimmed = report.trimmingCharacters(in: .whitespacesAndNewlines)
+            var savedURL: URL?
+            var failure: String?
+            if trimmed.isEmpty {
+                failure = "Отчёт пуст — сохранять нечего."
+            } else {
+                let fm = FileManager.default
+                if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+                    let logsDir = docs.appendingPathComponent("RecPlayLogs", isDirectory: true)
+                    let fileURL = logsDir.appendingPathComponent("state-\(Self.reportTimestamp()).txt")
+                    do {
+                        try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+                        try (report + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
+                        savedURL = fileURL
+                    } catch {
+                        failure = "Не удалось сохранить отчёт: \(error.localizedDescription)"
+                    }
+                } else {
+                    failure = "Не удалось получить каталог Documents для файла отчёта."
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isSharingReport = false
+                self.shareButton.isEnabled = true
+                if let failure = failure {
+                    self.footerLabel.text = failure
+                    self.footerLabel.textColor = .systemOrange
+                    let title = trimmed.isEmpty ? "Отчёт пуст" : "Отчёт не сохранён"
+                    let alert = UIAlertController(title: title, message: failure, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    self.present(alert, animated: true)
+                    return
+                }
+                guard let fileURL = savedURL else { return }
+                self.footerLabel.text = "Отчёт сохранён: Documents/RecPlayLogs/\(fileURL.lastPathComponent)"
+                self.footerLabel.textColor = .systemGreen
+                DiagnosticsManager.shared.log("[Status] Отчёт о состоянии сохранён: \(fileURL.path)")
+                let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+                // Обязательно для iPad (iPad16,1 — одна из целевых моделей Terminus).
+                activity.popoverPresentationController?.sourceView = sender
+                activity.popoverPresentationController?.sourceRect = sender.bounds
+                self.present(activity, animated: true)
+            }
+        }
     }
 
     // MARK: - Refresh
@@ -2414,6 +2481,83 @@ final class StatusDashboardViewController: UIViewController {
                         slideText: slideText,
                         rows: rows,
                         reportText: reportLines.joined(separator: "\n"))
+    }
+
+    /// Полный текстовый снимок для файла отчёта: устройство, iOS, сессия
+    /// Terminus, KASLR slide, bootstrap, Sileo, trust cache и read-only.
+    private static func buildFullReport(manager: JailbreakManager) -> String {
+        let profile = manager.backend.getDeviceProfile()
+        let snapshot = collectSnapshot(manager: manager)
+        var lines: [String] = []
+        lines.append("RecPlayJailbreak — отчёт о состоянии (\(reportDateText()))")
+        lines.append("Устройство: \(profile.machine)")
+        lines.append("Совместимость: \(profile.compatibility.localizedTitle) (\(profile.compatibility.rawValue))")
+        lines.append("iOS: \(profile.iOSVersion) (\(profile.buildNumber))")
+        lines.append("")
+        lines.append(snapshot.reportText)
+        lines.append("")
+        lines.append("--- Read-only проверка ---")
+        let readOnly = KernelTrustCache.readOnlyDiagnostics()
+        lines.append(contentsOf: readOnlyReportLines(readOnly))
+        return lines.joined(separator: "\n")
+    }
+
+    private static func readOnlyReportLines(_ report: KernelTrustCache.ReadOnlyReport) -> [String] {
+        var lines: [String] = []
+        if !report.kernelReady {
+            let reason = report.error ?? "данные недоступны без Kernel R/W"
+            lines.append("Сессия Terminus не активна: \(reason)")
+            return lines
+        }
+        if let error = report.error {
+            lines.append("Ошибка проверки read-only: \(error)")
+            return lines
+        }
+        let segCount = report.readOnlySegments.count
+        let writableCandidates = report.candidates.filter { $0.readOnlyReason == nil }.count
+        lines.append("Образов ядра: \(report.imagesCount)")
+        lines.append("Read-only сегментов: \(segCount)")
+        if let zone = report.zoneReadOnly {
+            lines.append(String(format: "RO-зона zone map: 0x%llx–0x%llx (proc_ro, ucred)",
+                                zone.lowerBound, zone.upperBound))
+        }
+        lines.append("Кандидатов trust cache: \(report.candidates.count), writable: \(writableCandidates)")
+        if report.readOnlySegments.isEmpty {
+            lines.append("Read-only сегменты: не найдено ни одного read-only сегмента.")
+        } else {
+            for segment in report.readOnlySegments {
+                let title = "\(segment.image):\(segment.name)"
+                let range = String(format: "0x%llx  +0x%llx", segment.start, segment.size)
+                lines.append("[read-only] \(title) \(range)")
+            }
+        }
+        if report.candidates.isEmpty {
+            lines.append("Кандидаты trust cache: не найдены.")
+        } else {
+            for candidate in report.candidates {
+                let address = String(format: "0x%llx", candidate.address)
+                if let reason = candidate.readOnlyReason {
+                    lines.append("[read-only] trust cache \(address) — read-only: \(reason) · \(candidate.source)")
+                } else {
+                    lines.append("[writable] trust cache \(address) — writable · \(candidate.source)")
+                }
+            }
+        }
+        return lines
+    }
+
+    private static func reportTimestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
+        return formatter.string(from: Date())
+    }
+
+    private static func reportDateText() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ru_RU")
+        formatter.dateFormat = "dd.MM.yyyy HH:mm:ss"
+        return formatter.string(from: Date())
     }
 }
 
