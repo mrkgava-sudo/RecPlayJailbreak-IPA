@@ -1268,6 +1268,7 @@ final class SileoInstallerViewController: UIViewController {
             setStep(.kernel, state: .idle, detail: "не активна — распаковка в Documents/jbroot")
             DiagnosticsManager.shared.log("[Installer] Сессия Terminus не активна: Sileo будет распакован в контейнер приложения без записи в /var/jb.")
         }
+        DiagnosticsManager.shared.log("[Installer] beginInstall: kernel_ready=\(jailbreakManager.backend.isKernelReady), bootstrap_installed=\(installer.isBootstrapInstalled()), root=\(SileoInstaller.installRoot)")
         startBootstrap()
     }
 
@@ -1318,8 +1319,14 @@ final class SileoInstallerViewController: UIViewController {
         setStep(.download, state: .running, detail: "0%")
         DiagnosticsManager.shared.log("[Installer] Загрузка \(SileoInstaller.packageIdentifier) \(SileoInstaller.packageVersion) с GitHub…")
 
+        var lastLoggedPercent = -10
         installer.downloadPackage(progress: { [weak self] value in
             self?.setStep(.download, state: .running, detail: String(format: "%.0f%%", value * 100))
+            let percent = Int((value * 100).rounded())
+            if percent >= lastLoggedPercent + 10 {
+                lastLoggedPercent = percent
+                DiagnosticsManager.shared.log("[Installer] Sileo: загрузка \(percent)%")
+            }
         }, completion: { [weak self] url, error in
             guard let self = self else { return }
             guard let debURL = url else {
@@ -1329,12 +1336,19 @@ final class SileoInstallerViewController: UIViewController {
                 return
             }
             self.setStep(.download, state: .done, detail: "файл сохранён")
+            var sizeText = "размер неизвестен"
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: debURL.path),
+               let bytes = attrs[.size] as? NSNumber {
+                sizeText = "\(bytes.intValue) байт"
+            }
+            DiagnosticsManager.shared.log("[Installer] Sileo: .deb скачан и проверен (\(sizeText))")
             self.startUnpack(debURL)
         })
     }
 
     private func startUnpack(_ debURL: URL) {
         setStep(.unpack, state: .running, detail: "разбор ar и tar…")
+        DiagnosticsManager.shared.log("[Installer] Sileo: разбор ar-контейнера и распаковка data.tar…")
         installer.unpackPackage(at: debURL, log: { line in
             DiagnosticsManager.shared.log("[Installer] \(line)")
         }, completion: { [weak self] staging, error in
@@ -1346,12 +1360,14 @@ final class SileoInstallerViewController: UIViewController {
                 return
             }
             self.setStep(.unpack, state: .done, detail: "data.tar распакован (xz/gzip/tar)")
+            DiagnosticsManager.shared.log("[Installer] Sileo: data.tar распакован в staging")
             self.startInstall(stagingDir)
         })
     }
 
     private func startInstall(_ stagingDir: URL) {
         setStep(.install, state: .running, detail: "копирование в \(SileoInstaller.installRoot)…")
+        DiagnosticsManager.shared.log("[Installer] Sileo: копирование в \(SileoInstaller.installRoot)…")
         installer.installToJB(stagingDir: stagingDir, log: { line in
             DiagnosticsManager.shared.log("[Installer] \(line)")
         }, completion: { [weak self] outcome in
