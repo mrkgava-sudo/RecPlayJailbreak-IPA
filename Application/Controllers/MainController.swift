@@ -727,6 +727,14 @@ final class SileoInstallerViewController: UIViewController {
         prominent: false,
         action: #selector(shareInstallerLogTapped(_:))
     )
+    private lazy var checkInstallButton: UIButton = makeInstallerButton(
+        title: "Проверить установку",
+        symbol: "checkmark.shield",
+        tint: .white,
+        prominent: false,
+        action: #selector(checkInstallationTapped)
+    )
+    private var isCheckingInstallation = false
 
     init(jailbreakManager: JailbreakManager, autoStart: Bool = false) {
         self.jailbreakManager = jailbreakManager
@@ -964,6 +972,7 @@ final class SileoInstallerViewController: UIViewController {
         stackView.addArrangedSubview(stepsCard)
         stackView.addArrangedSubview(resultLabel)
         stackView.addArrangedSubview(installButton)
+        stackView.addArrangedSubview(checkInstallButton)
         stackView.addArrangedSubview(secondaryRow)
     }
 
@@ -1247,6 +1256,101 @@ final class SileoInstallerViewController: UIViewController {
         formatter.locale = Locale(identifier: "ru_RU")
         formatter.dateFormat = "dd.MM.yyyy HH:mm:ss"
         return formatter.string(from: Date())
+    }
+
+    // MARK: - Проверка и восстановление установки
+
+    @objc private func checkInstallationTapped() {
+        guard !isInstalling else {
+            let alert = UIAlertController(title: "Проверка установки",
+                                          message: "Дождитесь завершения установки и повторите проверку.",
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        guard !isCheckingInstallation else { return }
+        isCheckingInstallation = true
+        checkInstallButton.isEnabled = false
+        installButton.isEnabled = false
+        DiagnosticsManager.shared.log("[Installer] Проверка установки…")
+        let installer = self.installer
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = installer.checkInstallation()
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isCheckingInstallation = false
+                self.checkInstallButton.isEnabled = true
+                self.installButton.isEnabled = !self.isInstalling
+                self.updateInstallButtonTitle()
+                self.showInstallCheckReport(report)
+            }
+        }
+    }
+
+    private func showInstallCheckReport(_ report: SileoInstaller.InstallCheckReport) {
+        let passedCount = report.items.filter { $0.passed }.count
+        var messageLines: [String] = []
+        for item in report.items {
+            let status = item.passed ? "OK" : "ОШИБКА"
+            DiagnosticsManager.shared.log("[Installer] Проверка: \(item.title) — \(status): \(item.detail)")
+            messageLines.append("\(status) · \(item.title)\n\(item.detail)")
+        }
+        DiagnosticsManager.shared.log("[Installer] Проверка завершена: пройдено \(passedCount) из \(report.items.count); нехватка файлов: \(report.needsRestore ? "да" : "нет")")
+
+        if report.needsRestore {
+            if report.canRestore {
+                messageLines.append("Не хватает файлов: их можно восстановить из уже скачанных архива bootstrap и .deb без повторной загрузки.")
+            } else if let note = report.missedArchivesNote {
+                messageLines.append("Восстановить без повторной загрузки нельзя: \(note).")
+            }
+        } else if passedCount == report.items.count {
+            messageLines.append("Установка в порядке.")
+        }
+
+        resultLabel.textColor = passedCount == report.items.count ? .systemGreen : .systemOrange
+        resultLabel.text = "Проверка установки: пройдено \(passedCount) из \(report.items.count) пунктов. Подробности в журнале."
+
+        let alert = UIAlertController(title: "Проверка установки",
+                                      message: messageLines.joined(separator: "\n\n"),
+                                      preferredStyle: .alert)
+        if report.canRestore {
+            alert.addAction(UIAlertAction(title: "Восстановить", style: .default) { [weak self] _ in
+                self?.startRestoreInstallation(report)
+            })
+        }
+        alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func startRestoreInstallation(_ report: SileoInstaller.InstallCheckReport) {
+        guard !isInstalling, !isCheckingInstallation else { return }
+        isCheckingInstallation = true
+        checkInstallButton.isEnabled = false
+        installButton.isEnabled = false
+        resultLabel.textColor = .secondaryLabel
+        resultLabel.text = "Восстановление установки из скачанных архивов…"
+        if let note = report.missedArchivesNote {
+            DiagnosticsManager.shared.log("[Installer] Восстановление: недоступно без загрузки — \(note)")
+        }
+        DiagnosticsManager.shared.log("[Installer] Восстановление установки из скачанных архивов…")
+        installer.restoreInstallation(from: report, log: { line in
+            DiagnosticsManager.shared.log("[Installer] \(line)")
+        }, completion: { [weak self] outcome in
+            guard let self = self else { return }
+            self.isCheckingInstallation = false
+            self.checkInstallButton.isEnabled = true
+            self.installButton.isEnabled = !self.isInstalling
+            self.updateInstallButtonTitle()
+            DiagnosticsManager.shared.log("[Installer] Восстановление: \(outcome.success ? "готово" : "ошибка") — \(outcome.message)")
+            self.resultLabel.textColor = outcome.success ? .systemGreen : .systemOrange
+            self.resultLabel.text = outcome.message
+            let alert = UIAlertController(title: outcome.success ? "Установка восстановлена" : "Восстановление не удалось",
+                                          message: outcome.message,
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.present(alert, animated: true)
+        })
     }
 
     @objc private func installTapped() {

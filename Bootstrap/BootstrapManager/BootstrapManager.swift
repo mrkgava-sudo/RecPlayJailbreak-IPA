@@ -463,63 +463,59 @@ final class SileoInstaller {
                        log: @escaping (String) -> Void,
                        completion: @escaping (URL?, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let data = try Data(contentsOf: debURL)
-                guard let members = Self.arMembers(of: data) else {
-                    DispatchQueue.main.async { completion(nil, "Не удалось разобрать ar-контейнер .deb") }
-                    return
-                }
-                log("deb: \(data.count) байт; члены ar: \(members.map { $0.name }.joined(separator: ", "))")
-                if let controlError = Self.verifyControl(members: members, log: log) {
-                    DispatchQueue.main.async { completion(nil, controlError) }
-                    return
-                }
-                guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }) else {
-                    DispatchQueue.main.async { completion(nil, "В .deb нет члена data.tar") }
-                    return
-                }
-                let tarData: Data
-                if dataMember.name.hasSuffix(".gz") {
-                    guard let inflated = Self.gunzip(dataMember.payload) else {
-                        DispatchQueue.main.async { completion(nil, "gzip data.tar не распаковался") }
-                        return
-                    }
-                    tarData = inflated
-                } else if dataMember.name.hasSuffix(".xz") {
-                    let bytes = [UInt8](dataMember.payload)
-                    guard let inflated = Self.unxz(dataMember.payload), !inflated.isEmpty else {
-                        DispatchQueue.main.async { completion(nil, "xz-поток data.tar.xz не декодировался (LZMA2)") }
-                        return
-                    }
-                    log("xz: \(bytes.count) → \(inflated.count) байт (LZMA2)")
-                    tarData = inflated
-                } else if dataMember.name.hasSuffix(".zst") {
-                    let bytes = [UInt8](dataMember.payload)
-                    guard let raw = Self.unzstd(bytes), !raw.isEmpty else {
-                        DispatchQueue.main.async { completion(nil, "zstd-поток data.tar.zst не декодировался") }
-                        return
-                    }
-                    log("zstd: \(bytes.count) → \(raw.count) байт")
-                    tarData = Data(raw)
-                } else if dataMember.name.hasSuffix(".tar") {
-                    tarData = dataMember.payload
-                } else {
-                    let suffix = dataMember.name.replacingOccurrences(of: "data.tar", with: "")
-                    DispatchQueue.main.async {
-                        completion(nil, "Сжатие data.tar\(suffix) пока не поддерживается (поддерживаются xz, gzip, zstd и несжатый tar)")
-                    }
-                    return
-                }
-                log("\(dataMember.name): \(dataMember.payload.count) байт → tar \(tarData.count) байт")
-                let staging = self.workDirectory.appendingPathComponent("staging", isDirectory: true)
-                try? FileManager.default.removeItem(at: staging)
-                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-                let files = try Self.extractTar(tarData, into: staging, log: log)
-                log("staging готов: \(files) файлов")
-                DispatchQueue.main.async { completion(staging, nil) }
-            } catch {
-                DispatchQueue.main.async { completion(nil, error.localizedDescription) }
+            let result = self.unpackPackageSync(at: debURL, log: log)
+            DispatchQueue.main.async { completion(result.0, result.1) }
+        }
+    }
+
+    private func unpackPackageSync(at debURL: URL, log: (String) -> Void) -> (URL?, String?) {
+        do {
+            let data = try Data(contentsOf: debURL)
+            guard let members = Self.arMembers(of: data) else {
+                return (nil, "Не удалось разобрать ar-контейнер .deb")
             }
+            log("deb: \(data.count) байт; члены ar: \(members.map { $0.name }.joined(separator: ", "))")
+            if let controlError = Self.verifyControl(members: members, log: log) {
+                return (nil, controlError)
+            }
+            guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }) else {
+                return (nil, "В .deb нет члена data.tar")
+            }
+            let tarData: Data
+            if dataMember.name.hasSuffix(".gz") {
+                guard let inflated = Self.gunzip(dataMember.payload) else {
+                    return (nil, "gzip data.tar не распаковался")
+                }
+                tarData = inflated
+            } else if dataMember.name.hasSuffix(".xz") {
+                let bytes = [UInt8](dataMember.payload)
+                guard let inflated = Self.unxz(dataMember.payload), !inflated.isEmpty else {
+                    return (nil, "xz-поток data.tar.xz не декодировался (LZMA2)")
+                }
+                log("xz: \(bytes.count) → \(inflated.count) байт (LZMA2)")
+                tarData = inflated
+            } else if dataMember.name.hasSuffix(".zst") {
+                let bytes = [UInt8](dataMember.payload)
+                guard let raw = Self.unzstd(bytes), !raw.isEmpty else {
+                    return (nil, "zstd-поток data.tar.zst не декодировался")
+                }
+                log("zstd: \(bytes.count) → \(raw.count) байт")
+                tarData = Data(raw)
+            } else if dataMember.name.hasSuffix(".tar") {
+                tarData = dataMember.payload
+            } else {
+                let suffix = dataMember.name.replacingOccurrences(of: "data.tar", with: "")
+                return (nil, "Сжатие data.tar\(suffix) пока не поддерживается (поддерживаются xz, gzip, zstd и несжатый tar)")
+            }
+            log("\(dataMember.name): \(dataMember.payload.count) байт → tar \(tarData.count) байт")
+            let staging = self.workDirectory.appendingPathComponent("staging", isDirectory: true)
+            try? FileManager.default.removeItem(at: staging)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            let files = try Self.extractTar(tarData, into: staging, log: log)
+            log("staging готов: \(files) файлов")
+            return (staging, nil)
+        } catch {
+            return (nil, error.localizedDescription)
         }
     }
 
@@ -783,6 +779,325 @@ final class SileoInstaller {
             }
         }
         return nil
+    }
+
+    // MARK: Проверка и восстановление установки
+
+    struct InstallCheckItem {
+        let title: String
+        let passed: Bool
+        let detail: String
+    }
+
+    struct InstallCheckReport {
+        let root: String?
+        let items: [InstallCheckItem]
+        let missingBootstrapFiles: [String]
+        let missingSileoFiles: [String]
+        let cdhashMismatch: Bool
+        let bootstrapArchiveURL: URL?
+        let packageArchiveURL: URL?
+
+        var needsRestore: Bool {
+            !missingBootstrapFiles.isEmpty || !missingSileoFiles.isEmpty || cdhashMismatch
+        }
+
+        var canRestore: Bool {
+            (!missingBootstrapFiles.isEmpty && bootstrapArchiveURL != nil) ||
+            ((!missingSileoFiles.isEmpty || cdhashMismatch) && packageArchiveURL != nil)
+        }
+
+        /// Чего не хватает для восстановления без повторной загрузки.
+        var missingArchivesNote: String? {
+            var notes: [String] = []
+            if !missingBootstrapFiles.isEmpty && bootstrapArchiveURL == nil {
+                notes.append("архив Procursus bootstrap (procursus-\(SileoInstaller.bootstrapVersion).tar.zst) не найден")
+            }
+            if (!missingSileoFiles.isEmpty || cdhashMismatch) && packageArchiveURL == nil {
+                notes.append("скачанный .deb Sileo (sileo-\(SileoInstaller.packageVersion).deb) не найден")
+            }
+            return notes.isEmpty ? nil : notes.joined(separator: "; ")
+        }
+    }
+
+    struct RestoreOutcome {
+        let success: Bool
+        let message: String
+    }
+
+    /// Проверяет реальные файлы установки в /var/jb или Documents/jbroot:
+    /// dpkg, apt-get, Sileo.app, право на исполнение, владельца root:wheel и
+    /// cdhash установленного Sileo против скачанного .deb.
+    func checkInstallation() -> InstallCheckReport {
+        let fm = FileManager.default
+        let roots = [Self.installRoot, Self.fallbackInstallRoot.path]
+        func hasAnyInstall(_ root: String) -> Bool {
+            fm.fileExists(atPath: root + "/usr/bin/dpkg") ||
+            fm.fileExists(atPath: root + "/usr/bin/apt-get") ||
+            fm.fileExists(atPath: root + "/Applications/Sileo.app")
+        }
+        let chosenRoot = roots.first(where: hasAnyInstall)
+        let root = chosenRoot ?? Self.installRoot
+        func notFound(_ name: String) -> String {
+            if let chosen = chosenRoot {
+                return "не найден в \(chosen)"
+            }
+            return "не найден ни в \(roots[0]), ни в \(roots[1])"
+        }
+
+        var items: [InstallCheckItem] = []
+        var missingBootstrap: [String] = []
+        var missingSileo: [String] = []
+
+        let dpkgPath = root + "/usr/bin/dpkg"
+        let aptPath = root + "/usr/bin/apt-get"
+        let appPath = root + "/Applications/Sileo.app"
+        let infoPath = appPath + "/Info.plist"
+        let sileoPath = appPath + "/Sileo"
+
+        let dpkgExists = fm.fileExists(atPath: dpkgPath)
+        if !dpkgExists { missingBootstrap.append("usr/bin/dpkg") }
+        items.append(InstallCheckItem(title: "usr/bin/dpkg", passed: dpkgExists,
+                                      detail: dpkgExists ? "найден: \(dpkgPath)" : notFound("usr/bin/dpkg")))
+
+        let aptExists = fm.fileExists(atPath: aptPath)
+        if !aptExists { missingBootstrap.append("usr/bin/apt-get") }
+        items.append(InstallCheckItem(title: "usr/bin/apt-get", passed: aptExists,
+                                      detail: aptExists ? "найден: \(aptPath)" : notFound("usr/bin/apt-get")))
+
+        let infoExists = fm.fileExists(atPath: infoPath)
+        let binaryExists = fm.fileExists(atPath: sileoPath)
+        let appFound = infoExists && binaryExists
+        if !appFound { missingSileo.append("Applications/Sileo.app") }
+        let appDetail: String
+        if appFound {
+            appDetail = "найден: \(appPath) (Info.plist и Sileo)"
+        } else if fm.fileExists(atPath: appPath) {
+            var missingParts: [String] = []
+            if !infoExists { missingParts.append("Info.plist") }
+            if !binaryExists { missingParts.append("Sileo") }
+            appDetail = "бандл \(appPath) неполный: нет \(missingParts.joined(separator: ", "))"
+        } else {
+            appDetail = notFound("Applications/Sileo.app")
+        }
+        items.append(InstallCheckItem(title: "Applications/Sileo.app", passed: appFound, detail: appDetail))
+
+        // Право на исполнение и владелец: dpkg, apt-get и бинарник Sileo.
+        let executables: [(name: String, path: String)] = [
+            ("usr/bin/dpkg", dpkgPath),
+            ("usr/bin/apt-get", aptPath),
+            ("Applications/Sileo.app/Sileo", sileoPath),
+        ]
+        var notExecutable: [String] = []
+        var missingExecutables: [String] = []
+        for target in executables {
+            if !fm.fileExists(atPath: target.path) {
+                missingExecutables.append(target.name)
+            } else if !Self.hasExecutePermission(target.path) {
+                notExecutable.append(target.name)
+            }
+        }
+        let execOK = notExecutable.isEmpty && missingExecutables.isEmpty
+        var execParts: [String] = []
+        if !notExecutable.isEmpty {
+            execParts.append("нет права на исполнение: \(notExecutable.joined(separator: ", "))")
+        }
+        if !missingExecutables.isEmpty {
+            execParts.append("файлы отсутствуют: \(missingExecutables.joined(separator: ", "))")
+        }
+        items.append(InstallCheckItem(title: "Право на исполнение", passed: execOK,
+                                      detail: execOK ? "dpkg, apt-get и Sileo исполняемые"
+                                                     : execParts.joined(separator: "; ")))
+
+        var wrongOwners: [String] = []
+        var ownedCount = 0
+        for target in executables where fm.fileExists(atPath: target.path) {
+            ownedCount += 1
+            guard let attrs = try? fm.attributesOfItem(atPath: target.path),
+                  let owner = attrs[.ownerAccountID] as? NSNumber,
+                  let group = attrs[.groupAccountID] as? NSNumber else {
+                wrongOwners.append("\(target.name): владелец не определён")
+                continue
+            }
+            if owner.intValue != 0 || group.intValue != 0 {
+                let ownerName = (attrs[.ownerAccountName] as? String) ?? "\(owner.intValue)"
+                let groupName = (attrs[.groupAccountName] as? String) ?? "\(group.intValue)"
+                wrongOwners.append("\(target.name): \(ownerName):\(groupName) (\(owner.intValue):\(group.intValue))")
+            }
+        }
+        let ownerOK: Bool
+        let ownerDetail: String
+        if ownedCount == 0 {
+            ownerOK = false
+            ownerDetail = "файлы не найдены — владелец не проверен"
+        } else if wrongOwners.isEmpty {
+            ownerOK = true
+            ownerDetail = "root:wheel у dpkg, apt-get и Sileo"
+        } else {
+            ownerOK = false
+            ownerDetail = "не root:wheel: \(wrongOwners.joined(separator: ", "))"
+        }
+        items.append(InstallCheckItem(title: "Владелец root:wheel", passed: ownerOK, detail: ownerDetail))
+
+        // cdhash установленного Sileo против скачанного .deb.
+        let debURL = workDirectory.appendingPathComponent("sileo-\(Self.packageVersion).deb")
+        let debExists = fm.fileExists(atPath: debURL.path)
+        var cdhashMismatch = false
+        let cdhashTitle = "cdhash Sileo (установленный / .deb)"
+        let cdhashItem: InstallCheckItem
+        if !binaryExists {
+            cdhashItem = InstallCheckItem(title: cdhashTitle, passed: false,
+                                          detail: "установленный Sileo не найден")
+        } else {
+            let installed = BinaryCodeSignature.inspect(binaryAt: sileoPath)
+            if let installedInfo = installed.info {
+                let installedHex = Self.hexString(installedInfo.cdhash20)
+                if !debExists {
+                    cdhashItem = InstallCheckItem(title: cdhashTitle, passed: false,
+                                                  detail: "установленный cdhash \(installedHex); скачанный .deb не найден — сравнение невозможно")
+                } else {
+                    let expected = Self.sileoBinaryFromDeb(debURL: debURL)
+                    if let expectedInfo = expected.info {
+                        let expectedHex = Self.hexString(expectedInfo.cdhash20)
+                        if expectedInfo.cdhash20 == installedInfo.cdhash20 {
+                            cdhashItem = InstallCheckItem(title: cdhashTitle, passed: true,
+                                                          detail: "совпадает с .deb: \(installedHex)")
+                        } else {
+                            cdhashMismatch = true
+                            cdhashItem = InstallCheckItem(title: cdhashTitle, passed: false,
+                                                          detail: "не совпадает: установленный \(installedHex), в .deb \(expectedHex)")
+                        }
+                    } else {
+                        cdhashMismatch = true
+                        cdhashItem = InstallCheckItem(title: cdhashTitle, passed: false,
+                                                      detail: "cdhash из .deb не вычислен: \(expected.error ?? "ошибка")")
+                    }
+                }
+            } else {
+                cdhashMismatch = debExists
+                cdhashItem = InstallCheckItem(title: cdhashTitle, passed: false,
+                                              detail: "cdhash установленного Sileo не вычислен: \(installed.error ?? "ошибка")")
+            }
+        }
+        items.append(cdhashItem)
+
+        let bootstrapArchive = workDirectory.appendingPathComponent("procursus-\(Self.bootstrapVersion).tar.zst")
+        let bootstrapURL = fm.fileExists(atPath: bootstrapArchive.path) ? bootstrapArchive : nil
+        let packageURL = debExists ? debURL : nil
+        return InstallCheckReport(root: chosenRoot, items: items,
+                                  missingBootstrapFiles: missingBootstrap,
+                                  missingSileoFiles: missingSileo,
+                                  cdhashMismatch: cdhashMismatch,
+                                  bootstrapArchiveURL: bootstrapURL,
+                                  packageArchiveURL: packageURL)
+    }
+
+    /// Восстанавливает недостающие файлы bootstrap и Sileo из уже скачанных
+    /// архивов (без повторной загрузки из сети) и честно возвращает результат.
+    func restoreInstallation(from report: InstallCheckReport,
+                             log: @escaping (String) -> Void,
+                             completion: @escaping (RestoreOutcome) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = self.performRestore(report: report, log: log)
+            DispatchQueue.main.async { completion(outcome) }
+        }
+    }
+
+    private func performRestore(report: InstallCheckReport, log: @escaping (String) -> Void) -> RestoreOutcome {
+        let needBootstrap = !report.missingBootstrapFiles.isEmpty
+        let needSileo = !report.missingSileoFiles.isEmpty || report.cdhashMismatch
+        guard needBootstrap || needSileo else {
+            return RestoreOutcome(success: true, message: "Файлы на месте — восстанавливать нечего.")
+        }
+        log("восстановление: bootstrap=\(needBootstrap ? "да" : "нет"), Sileo=\(needSileo ? "да" : "нет")")
+        var restored: [String] = []
+        var errors: [String] = []
+
+        if needBootstrap {
+            if let archive = report.bootstrapArchiveURL {
+                log("восстановление bootstrap из \(archive.lastPathComponent)…")
+                let outcome = performBootstrapInstall(archiveURL: archive, log: { log($0) }) { _ in }
+                if outcome.success {
+                    restored.append("bootstrap (\(outcome.installRoot))")
+                    log("восстановление bootstrap: файлы разложены в \(outcome.installRoot)")
+                } else {
+                    let reason = outcome.message ?? "ошибка установки bootstrap"
+                    errors.append("bootstrap: \(reason)")
+                    log("восстановление bootstrap: ошибка — \(reason)")
+                }
+            } else {
+                let reason = "скачанный архив bootstrap (procursus-\(Self.bootstrapVersion).tar.zst) не найден"
+                errors.append(reason)
+                log("восстановление bootstrap: \(reason)")
+            }
+        }
+
+        if needSileo {
+            if let debURL = report.packageArchiveURL {
+                log("восстановление Sileo из \(debURL.lastPathComponent)…")
+                let unpacked = unpackPackageSync(at: debURL, log: { log($0) })
+                if let error = unpacked.1 {
+                    errors.append("Sileo: \(error)")
+                    log("восстановление Sileo: распаковка не удалась — \(error)")
+                } else if let staging = unpacked.0 {
+                    let outcome = performInstall(stagingDir: staging, log: { log($0) })
+                    if outcome.success {
+                        restored.append("Sileo (\(outcome.installRoot))")
+                        log("восстановление Sileo: файлы разложены в \(outcome.installRoot)")
+                    } else {
+                        let reason = outcome.message ?? "ошибка установки Sileo"
+                        errors.append("Sileo: \(reason)")
+                        log("восстановление Sileo: ошибка — \(reason)")
+                    }
+                }
+            } else {
+                let reason = "скачанный .deb Sileo (sileo-\(Self.packageVersion).deb) не найден"
+                errors.append(reason)
+                log("восстановление Sileo: \(reason)")
+            }
+        }
+
+        if errors.isEmpty {
+            let message = restored.isEmpty
+                ? "Восстановление завершено."
+                : "Восстановлено: \(restored.joined(separator: ", "))."
+            return RestoreOutcome(success: true, message: message)
+        }
+        let prefix = restored.isEmpty ? "" : "Восстановлено: \(restored.joined(separator: ", ")). "
+        return RestoreOutcome(success: false, message: prefix + "Ошибки: " + errors.joined(separator: "; "))
+    }
+
+    private static func hasExecutePermission(_ path: String) -> Bool {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let permissions = attrs[.posixPermissions] as? NSNumber {
+            return (permissions.intValue & 0o111) != 0
+        }
+        return FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    private static func hexString(_ data: Data) -> String {
+        return data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// cdhash бинарника Sileo внутри скачанного .deb (для сверки с установленным).
+    private static func sileoBinaryFromDeb(debURL: URL) -> (info: BinaryCodeSignature.Info?, error: String?) {
+        let data: Data
+        do {
+            data = try Data(contentsOf: debURL)
+        } catch {
+            return (nil, "не удалось прочитать .deb: \(cleanError(error))")
+        }
+        guard let members = arMembers(of: data) else { return (nil, "не разобран ar-контейнер .deb") }
+        guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }) else {
+            return (nil, "в .deb нет члена data.tar")
+        }
+        guard let tarData = decompressTarMember(name: dataMember.name, payload: dataMember.payload) else {
+            return (nil, "\(dataMember.name) не распаковался")
+        }
+        guard let binary = tarEntry(named: "Applications/Sileo.app/Sileo", in: tarData) else {
+            return (nil, "в data.tar нет Applications/Sileo.app/Sileo")
+        }
+        return BinaryCodeSignature.inspect(binaryData: binary, label: "Sileo из .deb")
     }
 
     /// Свободное место на томе для пути (по ближайшему существующему каталогу).
@@ -1079,8 +1394,9 @@ final class SileoInstaller {
                     let installedDpkg = systemRoot.appendingPathComponent("usr/bin/dpkg")
                     let installedApt = systemRoot.appendingPathComponent("usr/bin/apt-get")
                     if fm.fileExists(atPath: installedDpkg.path), fm.fileExists(atPath: installedApt.path) {
+                        // Архив bootstrap остаётся в workDirectory: из него работает
+                        // восстановление установки без повторной загрузки.
                         try? fm.removeItem(at: staging)
-                        try? fm.removeItem(at: archiveURL)
                         progress(1.0)
                         log("bootstrap установлен в \(systemRoot.path): dpkg и apt-get на месте")
                         return InstallOutcome(success: true, installRoot: systemRoot.path,
@@ -1114,7 +1430,6 @@ final class SileoInstaller {
                             root: fallback.path, fallback: true)
             }
             try? fm.removeItem(at: staging)
-            try? fm.removeItem(at: archiveURL)
             progress(1.0)
             log("bootstrap установлен в \(fallback.path): dpkg и apt-get на месте")
             return InstallOutcome(success: true, installRoot: fallback.path,

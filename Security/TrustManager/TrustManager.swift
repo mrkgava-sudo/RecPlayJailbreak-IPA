@@ -126,11 +126,16 @@ enum BinaryCodeSignature {
         guard let fileData = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else {
             return (nil, "файл не читается: \(path)")
         }
-        guard let slice = thinMachOSlice(in: fileData) else {
-            return (nil, "не Mach-O 64 (arm64/arm64e): \(path)")
+        return inspect(binaryData: fileData, label: path)
+    }
+
+    /// То же для уже прочитанных байт бинарника (например, извлечённого из .deb).
+    static func inspect(binaryData: Data, label: String) -> (info: Info?, error: String?) {
+        guard let slice = thinMachOSlice(in: binaryData) else {
+            return (nil, "не Mach-O 64 (arm64/arm64e): \(label)")
         }
         guard let range = codeSignatureRange(in: slice) else {
-            return (nil, "нет LC_CODE_SIGNATURE: \(path)")
+            return (nil, "нет LC_CODE_SIGNATURE: \(label)")
         }
         return cdhash(in: slice, signatureRange: range)
     }
