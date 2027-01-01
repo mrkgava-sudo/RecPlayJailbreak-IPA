@@ -865,4 +865,15 @@ final class JailbreakTests: XCTestCase {
         XCTAssertNil(SileoInstaller.unzstd([UInt8](data.prefix(12))))
         XCTAssertNil(SileoInstaller.unzstd([0x28, 0xB5, 0x2F, 0xFD]))
     }
+
+    // 21. Read-only защита (SPTM): классификация сегментов образов ядра —
+    // запись запрещена в __TEXT/__TEXT_EXEC и constified __DATA_CONST.
+    func testReadOnlySegmentClassification() {
+        XCTAssertTrue(KernelTrustCache.isReadOnlySegment(name: "__TEXT", initprot: 0x5))
+        XCTAssertTrue(KernelTrustCache.isReadOnlySegment(name: "__TEXT_EXEC", initprot: 0x5))
+        XCTAssertTrue(KernelTrustCache.isReadOnlySegment(name: "__DATA_CONST", initprot: 0x3))
+        XCTAssertTrue(KernelTrustCache.isReadOnlySegment(name: "__DATA", initprot: 0x1))
+        XCTAssertFalse(KernelTrustCache.isReadOnlySegment(name: "__DATA", initprot: 0x3))
+        XCTAssertFalse(KernelTrustCache.isReadOnlySegment(name: "__DATA_DIRTY", initprot: 0x3))
+    }
 }

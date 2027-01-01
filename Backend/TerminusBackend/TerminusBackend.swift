@@ -313,6 +313,16 @@ final class TerminusBackendImpl: TerminusBackend {
                 return
             }
 
+            // Read-only защита (SPTM): запись в отображённую только для чтения
+            // страницу ядра даёт Data Abort и панику — такую запись отменяем.
+            if let readOnly = KernelTrustCache.readOnlySegmentDescription(address: address, length: data.count) {
+                let message = "Адрес 0x\(String(address, radix: 16)) лежит в read-only сегменте \(readOnly) — запись отменена."
+                self.setLastError(message)
+                self.emitLog("kwritebuf SKIPPED (read-only): \(message)")
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+
             let bytes = [UInt8](data)
             let status: Int32 = bytes.withUnsafeBufferPointer { ptr in
                 guard let baseAddress = ptr.baseAddress else { return Int32(-2) }
