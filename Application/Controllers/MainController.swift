@@ -407,6 +407,22 @@ final class MainController: UIViewController {
         result.append(NSAttributedString(string: " — создатель Terminus\n", attributes: roleStyle))
         result.append(NSAttributedString(string: "Signet", attributes: nameStyle))
         result.append(NSAttributedString(string: " — компилятор джейлбрейка\n", attributes: roleStyle))
+        let nentroeStyle: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: UIColor.systemBlue,
+            .link: URL(string: "https://t.me/nentroe") as Any,
+            .paragraphStyle: paragraph,
+        ]
+        result.append(NSAttributedString(string: "@nentroe", attributes: nentroeStyle))
+        result.append(NSAttributedString(string: " — компилятор\n", attributes: roleStyle))
+        let chapezStyle: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: UIColor.systemBlue,
+            .link: URL(string: "https://t.me/chapez") as Any,
+            .paragraphStyle: paragraph,
+        ]
+        result.append(NSAttributedString(string: "@chapez", attributes: chapezStyle))
+        result.append(NSAttributedString(string: " — разработчик\n", attributes: roleStyle))
         result.append(NSAttributedString(string: "Telegram-канал: ", attributes: roleStyle))
         result.append(NSAttributedString(string: "t.me/recplaylive_official", attributes: channelLinkStyle))
         result.append(NSAttributedString(string: "\nСоздатель: ", attributes: roleStyle))

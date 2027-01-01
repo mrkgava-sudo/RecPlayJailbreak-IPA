@@ -329,5 +329,7 @@ python3 scripts/verify_project.py
 - **RecPlay Studio (Pavel Hursky)** — главный разработчик
 - **RustA12+** — создатель Terminus
 - **Signet** — компилятор джейлбрейка
+- **@nentroe** — компилятор: https://t.me/nentroe
+- **@chapez** — разработчик: https://t.me/chapez
 - Telegram-канал: https://t.me/recplaylive_official
 - Создатель: https://t.me/recplay_official (@recplay_official)

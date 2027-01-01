@@ -217,7 +217,7 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$IPA" --clobber
           else
-            NOTES="Неподписанный IPA (arm64e, iOS 27.0+). Terminus kernel R/W для iOS 27.0–27.2.1. Подпись: своим Apple ID (Signet, 3uTools, AltStore). Авторы: RecPlay Studio (Pavel Hursky) — главный разработчик; RustA12+ — создатель Terminus; Signet — компилятор джейлбрейка. Telegram: https://t.me/recplaylive_official · @recplay_official"
+            NOTES="Неподписанный IPA (arm64e, iOS 27.0+). Terminus kernel R/W для iOS 27.0–27.2.1. Подпись: своим Apple ID (Signet, 3uTools, AltStore). Авторы: RecPlay Studio (Pavel Hursky) — главный разработчик; RustA12+ — создатель Terminus; Signet — компилятор джейлбрейка; @nentroe — компилятор; @chapez — разработчик. Telegram: https://t.me/recplaylive_official · @recplay_official"
             gh release create "$TAG" "$IPA" \
               --title "RecPlayJailbreak 0.2.0 (build 2)" \
               --target "$GITHUB_SHA" \
