@@ -77,22 +77,66 @@ final class DiagnosticsManager {
         handler?(entry)
     }
 
-    /// Пишет каждую строку в Documents/RecPlayLogs/live.log сразу, чтобы журнал
-    /// пережил паника ядра / перезагрузку устройства. Важные строки установки
-    /// дополнительно синхронизируются на диск (fsync).
+    /// Начинает диагностический запуск с контекстом устройства и приложения.
+    /// Не записывает UDID, пути контейнера или пользовательские данные.
+    @discardableResult
+    func beginDiagnosticSession(profile: DeviceProfile, operation: String) -> String {
+        let sessionID = UUID().uuidString.lowercased()
+        let info = Bundle.main.infoDictionary ?? [:]
+        let appVersion = info["CFBundleShortVersionString"] as? String ?? "unavailable"
+        let appBuild = info["CFBundleVersion"] as? String ?? "unavailable"
+        let bundleID = Bundle.main.bundleIdentifier ?? "unavailable"
+        let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let thermalState: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermalState = "nominal"
+        case .fair: thermalState = "fair"
+        case .serious: thermalState = "serious"
+        case .critical: thermalState = "critical"
+        @unknown default: thermalState = "unknown"
+        }
+
+        log("[Diagnostics] ===== session_start id=\(sessionID) schema=1 =====")
+        log("[Diagnostics] operation=\(operation)")
+        log("[Diagnostics] app_version=\(appVersion) app_build=\(appBuild) bundle_id=\(bundleID)")
+        log("[Diagnostics] device_machine=\(profile.machine) hw_model=\(systemInfoValue("hw.model"))")
+        log("[Diagnostics] os_version=\(profile.iOSVersion) os_build=\(profile.buildNumber) kernel_release=\(systemInfoValue("kern.osrelease"))")
+        log("[Diagnostics] compatibility=\(profile.compatibility.rawValue)")
+        log("[Diagnostics] physical_memory_bytes=\(ProcessInfo.processInfo.physicalMemory) low_power_mode=\(lowPowerMode) thermal_state=\(thermalState)")
+        log("[Diagnostics] kernel_ready_before_init=\(RPJKrwIsReady())")
+        return sessionID
+    }
+
+    func endDiagnosticSession(id: String, outcome: String) {
+        log("[Diagnostics] session_end id=\(id) outcome=\(outcome)")
+    }
+
+    private func systemInfoValue(_ name: String) -> String {
+        let value = RPJSystemInfoValue(name).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? "unavailable" : value
+    }
+
+    /// Записывает все строки, но принудительно синхронизирует на диск важные
+    /// этапы Terminus/KASLR/ANE и ошибки, чтобы журнал пережил перезагрузку.
     private func appendToDisk(message: String) {
         guard let handle = liveLogHandle else { return }
         diskLock.lock()
         defer { diskLock.unlock() }
         let line = "[\(fileFormatter.string(from: Date()))] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
-        let important = message.contains("[Installer]") || message.contains("[TrustCache]")
+        let lowercased = message.lowercased()
+        let installationEvent = message.contains("[Installer]") || message.contains("[TrustCache]")
             || message.contains("[Bootstrap]") || message.contains("[RecPlay]")
-            || message.contains("bootstrap") || message.contains("Sileo")
+            || lowercased.contains("bootstrap") || lowercased.contains("sileo")
+        let engineEvent = lowercased.contains("kaslr") || lowercased.contains("krw")
+            || lowercased.contains("ane") || message.contains("[Diagnostics]")
+        let failureEvent = ["failed", "failure", "error", "cleanup"].contains {
+            lowercased.contains($0)
+        }
         do {
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
-            if important {
+            if installationEvent || engineEvent || failureEvent {
                 try handle.synchronize()
             }
         } catch {

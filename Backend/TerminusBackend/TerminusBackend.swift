@@ -133,33 +133,42 @@ final class TerminusBackendImpl: TerminusBackend {
 
     func verifyKernelAccess(completion: @escaping (Bool) -> Void) {
         let profile = profileProvider()
+        let diagnostics = DiagnosticsManager.shared
+        let sessionID = diagnostics.beginDiagnosticSession(profile: profile, operation: "krw_init")
 
         guard profile.compatibility != .unsupported else {
             let message = "iOS \(profile.iOSVersion) (\(profile.buildNumber)) не поддерживается. " +
                 "Эксплойт работает на iOS 27.0–27.2.1 и исправлен в iOS 27.3 beta 1 (24C5037i)."
             setLastError(message)
-            DiagnosticsManager.shared.log("[RecPlay] \(message)")
+            diagnostics.log("[Diagnostics] krw_init_result=blocked_unsupported")
+            diagnostics.log("[RecPlay] \(message)")
+            diagnostics.endDiagnosticSession(id: sessionID, outcome: "blocked_unsupported")
             DispatchQueue.main.async { completion(false) }
             return
         }
 
         if profile.compatibility == .requiresVerification {
+            emitLog("[Diagnostics] hardware_pair_validation=requires_verification pair=\(profile.machine)/\(profile.buildNumber)")
             emitLog("Пара \(profile.machine)/\(profile.buildNumber) не в списке железно проверенных upstream; " +
                     "Terminus выведет layout из точного kernelcache и остановится до загрузки моделей, если layout не поддержан.")
         }
 
         queue.async { [weak self] in
             guard let self = self else {
+                diagnostics.endDiagnosticSession(id: sessionID, outcome: "backend_deallocated")
                 DispatchQueue.main.async { completion(false) }
                 return
             }
 
-            if !self.bridge.isReady() {
+            let readyBeforeInit = self.bridge.isReady()
+            if !readyBeforeInit {
                 let status = self.bridge.initializeKrw { [weak self] line in
                     self?.emitLog(line)
                 }
+                let readyAfterInit = self.bridge.isReady()
+                self.emitLog("[Diagnostics] krw_init_result status=\(status) status_ok=\(status == self.bridge.statusOK) ready=\(readyAfterInit)")
 
-                if status != self.bridge.statusOK || !self.bridge.isReady() {
+                if status != self.bridge.statusOK || !readyAfterInit {
                     let engineError = self.bridge.lastError()
                     var message = engineError.isEmpty
                         ? "Terminus krw_init завершился с ошибкой (код \(status))"
@@ -167,17 +176,23 @@ final class TerminusBackendImpl: TerminusBackend {
 
                     // Завершаем частичную настройку, чтобы не оставлять ядро в промежуточном состоянии.
                     let cleanupStatus = self.bridge.deinitializeKrw()
-                    if cleanupStatus != self.bridge.statusOK || self.bridge.isReady() {
-                        let cleanupMessage = self.bridge.lastError()
+                    let cleanupReady = self.bridge.isReady()
+                    let cleanupMessage = self.bridge.lastError()
+                    let cleanupSucceeded = cleanupStatus == self.bridge.statusOK && !cleanupReady
+                    self.emitLog("[Diagnostics] krw_cleanup_result status=\(cleanupStatus) status_ok=\(cleanupStatus == self.bridge.statusOK) ready=\(cleanupReady) detail=\(cleanupMessage.isEmpty ? "none" : cleanupMessage)")
+                    if !cleanupSucceeded {
                         message += "; очистка частичной сессии не завершена (код \(cleanupStatus)): \(cleanupMessage). " +
                             "Рекомендуется перезагрузить устройство перед повторной попыткой."
                     }
 
                     self.setLastError(message)
                     self.emitLog("KRW init FAILED: \(message)")
+                    diagnostics.endDiagnosticSession(id: sessionID, outcome: cleanupSucceeded ? "krw_init_failed_cleanup_ok" : "krw_init_failed_cleanup_failed")
                     DispatchQueue.main.async { completion(false) }
                     return
                 }
+            } else {
+                self.emitLog("[Diagnostics] krw_init_result skipped=already_ready ready=true")
             }
 
             // Доказательство живого чтения, как в self-test upstream Terminus.
@@ -187,7 +202,11 @@ final class TerminusBackendImpl: TerminusBackend {
                 if !detail.isEmpty { message += " \(detail)" }
                 self.setLastError(message)
                 self.emitLog("KRW self-test FAILED: \(message)")
-                _ = self.bridge.deinitializeKrw()
+                let cleanupStatus = self.bridge.deinitializeKrw()
+                let cleanupReady = self.bridge.isReady()
+                let cleanupMessage = self.bridge.lastError()
+                self.emitLog("[Diagnostics] self_test_cleanup_result status=\(cleanupStatus) status_ok=\(cleanupStatus == self.bridge.statusOK) ready=\(cleanupReady) detail=\(cleanupMessage.isEmpty ? "none" : cleanupMessage)")
+                diagnostics.endDiagnosticSession(id: sessionID, outcome: "self_test_failed")
                 DispatchQueue.main.async { completion(false) }
                 return
             }
@@ -196,6 +215,7 @@ final class TerminusBackendImpl: TerminusBackend {
             let base = self.bridge.kernelBase()
             let slide = self.bridge.kernelSlide()
             self.emitLog(String(format: "KRW SELFTEST PASS: base=0x%llx slide=0x%llx (Mach-O MH_MAGIC_64 прочитан через ядро)", base, slide))
+            diagnostics.endDiagnosticSession(id: sessionID, outcome: String(format: "success kernel_base=0x%llx kaslr_slide=0x%llx", base, slide))
             DispatchQueue.main.async { completion(true) }
         }
     }
