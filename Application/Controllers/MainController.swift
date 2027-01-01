@@ -404,7 +404,7 @@ final class MainController: UIViewController {
             jailbreakButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             jailbreakButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             jailbreakButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            jailbreakButton.heightAnchor.constraint(equalToConstant: 68),
+            jailbreakButton.heightAnchor.constraint(equalToConstant: 70),
 
             heroFootLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             heroFootLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
@@ -786,18 +786,13 @@ final class SileoInstallerViewController: UIViewController {
     }()
     private var stageRows: [Int: JailbreakStageRowView] = [:]
     private var currentRunningStage: Int?
-
-    private var stepStates: [Int: StepState] = [:]
     private var stepDetails: [Int: String] = [:]
-    private var displayedStage: SileoInstallStage?
-    private var displayedState: StepState = .idle
-    private var transitionWorkItem: DispatchWorkItem?
+
     private var isInstalling = false
     private let autoStart: Bool
     private var didAutoStart = false
     private var kernelWaitTimer: Timer?
-    private var didLogFirstStage = false
-    private var footerRow: UIStackView?
+    private var isCheckingInstallation = false
 
     private let resultLabel: UILabel = {
         let label = UILabel()
@@ -816,28 +811,6 @@ final class SileoInstallerViewController: UIViewController {
         prominent: true,
         action: #selector(installTapped)
     )
-    private lazy var packagesButton: UIButton = makeInstallerButton(
-        title: "Пакеты",
-        symbol: "shippingbox",
-        tint: .white,
-        prominent: false,
-        action: #selector(packagesTapped)
-    )
-    private lazy var shareLogButton: UIButton = makeInstallerButton(
-        title: "Поделиться логом",
-        symbol: "square.and.arrow.up",
-        tint: .white,
-        prominent: false,
-        action: #selector(shareInstallerLogTapped(_:))
-    )
-    private lazy var checkInstallButton: UIButton = makeInstallerButton(
-        title: "Проверить установку",
-        symbol: "checkmark.shield",
-        tint: .white,
-        prominent: false,
-        action: #selector(checkInstallationTapped)
-    )
-    private var isCheckingInstallation = false
 
     init(jailbreakManager: JailbreakManager, autoStart: Bool = false) {
         self.jailbreakManager = jailbreakManager
@@ -853,7 +826,6 @@ final class SileoInstallerViewController: UIViewController {
 
     deinit {
         kernelWaitTimer?.invalidate()
-        transitionWorkItem?.cancel()
     }
 
     override func viewDidLoad() {
@@ -1049,16 +1021,12 @@ final class SileoInstallerViewController: UIViewController {
     }
 
     private func showIdlePlaceholder() {
-        displayedStage = nil
-        displayedState = .idle
         clearStageRail()
         resultLabel.text = "Procursus bootstrap · Sileo \(SileoInstaller.packageVersion)"
         resultLabel.textColor = UIColor(red: 0.10, green: 0.34, blue: 0.20, alpha: 0.86)
     }
 
     private func clearStageRail() {
-        transitionWorkItem?.cancel()
-        transitionWorkItem = nil
         currentRunningStage = nil
         for view in stageListView.arrangedSubviews {
             stageListView.removeArrangedSubview(view)
@@ -1085,25 +1053,11 @@ final class SileoInstallerViewController: UIViewController {
         }
     }
 
-    private func ensureFooterRow() -> UIStackView {
-        if let existing = footerRow { return existing }
-        let row = UIStackView(arrangedSubviews: [packagesButton, checkInstallButton, shareLogButton])
-        row.axis = .horizontal
-        row.spacing = 8
-        row.distribution = .fillEqually
-        footerRow = row
-        return row
-    }
-
     private func setStep(_ stage: SileoInstallStage, state: StepState, detail: String? = nil) {
         let text = detail ?? defaultDetail(for: state)
         let raw = stage.rawValue
-        stepStates[raw] = state
         stepDetails[raw] = text
 
-        if !didLogFirstStage && state == .running {
-            didLogFirstStage = true
-        }
         switch state {
         case .idle:
             if let row = stageRows.removeValue(forKey: raw) {
@@ -1270,7 +1224,6 @@ final class SileoInstallerViewController: UIViewController {
         }
         guard !isCheckingInstallation else { return }
         isCheckingInstallation = true
-        checkInstallButton.isEnabled = false
         installButton.isEnabled = false
         DiagnosticsManager.shared.log("[Installer] Проверка установки…")
         let installer = self.installer
@@ -1279,8 +1232,6 @@ final class SileoInstallerViewController: UIViewController {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.isCheckingInstallation = false
-                self.checkInstallButton.isEnabled = true
-                self.installButton.isEnabled = !self.isInstalling
                 self.updateInstallButtonTitle()
                 self.showInstallCheckReport(report)
             }
@@ -1325,9 +1276,8 @@ final class SileoInstallerViewController: UIViewController {
     private func startRestoreInstallation(_ report: SileoInstaller.InstallCheckReport) {
         guard !isInstalling, !isCheckingInstallation else { return }
         isCheckingInstallation = true
-        checkInstallButton.isEnabled = false
         installButton.isEnabled = false
-        resultLabel.textColor = .secondaryLabel
+        resultLabel.textColor = UIColor(red: 0.10, green: 0.34, blue: 0.20, alpha: 0.86)
         resultLabel.text = "Восстановление установки из скачанных архивов…"
         if let note = report.missingArchivesNote {
             DiagnosticsManager.shared.log("[Installer] Восстановление: недоступно без загрузки — \(note)")
@@ -1338,8 +1288,6 @@ final class SileoInstallerViewController: UIViewController {
         }, completion: { [weak self] outcome in
             guard let self = self else { return }
             self.isCheckingInstallation = false
-            self.checkInstallButton.isEnabled = true
-            self.installButton.isEnabled = !self.isInstalling
             self.updateInstallButtonTitle()
             DiagnosticsManager.shared.log("[Installer] Восстановление: \(outcome.success ? "готово" : "ошибка") — \(outcome.message)")
             self.resultLabel.textColor = outcome.success ? .systemGreen : .systemOrange
@@ -1365,7 +1313,7 @@ final class SileoInstallerViewController: UIViewController {
         for stage in SileoInstallStage.allCases {
             setStep(stage, state: .idle)
         }
-        resultLabel.textColor = .secondaryLabel
+        resultLabel.textColor = UIColor(red: 0.10, green: 0.34, blue: 0.20, alpha: 0.86)
         resultLabel.text = "Запуск Terminus (Kernel R/W)…"
         setStep(.kernel, state: .running, detail: "krw_init: ANE / KASLR / socket carrier… холодный старт до нескольких минут")
         DiagnosticsManager.shared.log("[Installer] Запуск Terminus из установщика Sileo (krw_init)…")
