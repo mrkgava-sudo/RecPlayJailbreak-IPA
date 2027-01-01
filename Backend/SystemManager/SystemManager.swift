@@ -88,10 +88,21 @@ enum KernelPrivilegeEscalation {
         let decoded: UInt64
     }
 
+    /// Прямая запись p_ucred в proc_ro паникует ядро: proc_ro и ucred лежат в
+    /// read-only зоне zone map (GZAlloc) под защитой SPTM, а запись идёт
+    /// socket carrier'ом без снятия read-only. Подмена отключена, установка
+    /// идёт через sandbox-путь RPKBeginRootFileWrite.
+    static let isUcredSubstitutionEnabled = false
+    static let disabledReason =
+        "ucred-подмена отключена: proc_ro в read-only зоне GZAlloc, прямая запись p_ucred паникует; используется sandbox-путь"
+
     /// Захватывает права донора. При успехе процесс уже работает с ucred
     /// донора — обязательно вызвать release(_:) после операции.
     static func acquire(donorPID: pid_t = 1,
                         donorName: String = "launchd") -> (Session?, String?) {
+        guard isUcredSubstitutionEnabled else {
+            return (nil, disabledReason)
+        }
         guard RPJKrwIsReady() else {
             return (nil, "сессия Terminus не активна")
         }
@@ -480,12 +491,21 @@ enum KernelTrustCache {
         return perform(binaries: binaries, write: true)
     }
 
+    /// Долговечные контрольные точки в журнале (с fsync): при панике по
+    /// последней строке видно, на каком шаге trust cache она случилась.
+    private static func trustLog(_ message: String) {
+        DiagnosticsManager.shared.log("[TrustCache] \(message)")
+    }
+
     private static func perform(binaries: [(name: String, path: String)],
                                 write: Bool) -> TrustReport {
         var details: [String] = []
         guard RPJKrwIsReady() else {
             return TrustReport(success: false, added: [], alreadyPresent: [],
                                error: "сессия Terminus (Kernel R/W) не активна", details: details)
+        }
+        if write {
+            trustLog(String(format: "add: бинарников %d, старт поиска trust cache", binaries.count))
         }
         var parsed: [(name: String, cdhash: Data)] = []
         var failures: [String] = []
@@ -499,6 +519,7 @@ enum KernelTrustCache {
             }
         }
         guard failures.isEmpty else {
+            if write { trustLog("add: ошибка cdhash: \(failures.joined(separator: "; "))") }
             return TrustReport(success: false, added: [], alreadyPresent: [],
                                error: failures.joined(separator: "; "), details: details)
         }
@@ -506,6 +527,9 @@ enum KernelTrustCache {
         // Если кандидат лежит в read-only сегменте (__DATA_CONST после constify,
         // __TEXT и т.п.), не пишем в него — берём следующего кандидата.
         let candidates = discoverTrustCaches(details: &details, limit: write ? 8 : 1)
+        if write {
+            trustLog(String(format: "поиск завершён: кандидатов %d", candidates.count))
+        }
         guard !candidates.isEmpty else {
             return TrustReport(success: false, added: [], alreadyPresent: [],
                                error: "trust cache ядра не найден или не подтверждён", details: details)
@@ -519,6 +543,10 @@ enum KernelTrustCache {
 
         for candidate in candidates {
             let header = candidate.header
+            if write {
+                trustLog(String(format: "кандидат 0x%llx [%@]: чтение таблицы записей",
+                                header.address, candidate.source))
+            }
             guard let existing = readExistingCdhashes(header, details: &details) else {
                 let reason = "trust cache \(hexAddress(header.address)) [\(candidate.source)]: таблица не читается — пробуем следующий"
                 details.append(reason)
@@ -550,6 +578,11 @@ enum KernelTrustCache {
             let tableStart = header.address + UInt64(headerSize)
             let usedEnd = tableStart + UInt64(header.numEntries) * UInt64(header.entrySize)
             let needed = missing.count * header.entrySize
+            if write {
+                trustLog(String(format: "таблица 0x%llx: записей %u, уже есть %d, добавляю %d (хвост 0x%llx+%d)",
+                                header.address, header.numEntries, present.count, missing.count,
+                                usedEnd, needed))
+            }
 
             // Read-only защита (SPTM): запись в отображённую только для чтения
             // страницу ядра даёт Data Abort и панику, поэтому такой кандидат пропускаем.
@@ -632,6 +665,10 @@ enum KernelTrustCache {
                 continue
             }
             details.append("trust cache: добавлено \(missing.count), записей стало \(newCount)")
+            if write {
+                trustLog(String(format: "trust cache обновлён: добавлено %d, записей стало %u",
+                                missing.count, newCount))
+            }
             return TrustReport(success: true, added: missing.map { $0.name },
                                alreadyPresent: present, error: nil, details: details)
         }
@@ -1075,6 +1112,11 @@ enum KernelTrustCache {
         guard !uuid.allSatisfy({ $0 == 0xFF }) else { return nil }
         let total = UInt64(headerSize) + UInt64(count) * UInt64(entrySize)
         guard total <= 16 * 1024 * 1024 else { return nil }
+        // Заголовок внутри образа ядра: вся таблица должна лежать в сегментах
+        // образа, иначе чтение записей уйдёт в незамапленную память и уронит ядро.
+        if liesInsideImageRange(address, length: headerSize) {
+            guard liesInsideImageRange(address, length: Int(total)) else { return nil }
+        }
         // Выборочная проверка записей: cdhash не нулевой, flags правдоподобны.
         // Читаем только те записи, чьё чтение безопасно: внутри образа ядра
         // или в той же странице, что и заголовок (не пересекая её границу).

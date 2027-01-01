@@ -1162,7 +1162,6 @@ final class SileoInstaller {
         }
         let prefix = stagingDir.standardizedFileURL.path + "/"
         var copied = 0
-        var copiedFiles: [(url: URL, relative: String)] = []
         while let src = enumerator.nextObject() as? URL {
             let srcPath = src.standardizedFileURL.path
             guard srcPath.hasPrefix(prefix) else { continue }
@@ -1184,26 +1183,15 @@ final class SileoInstaller {
             if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
             try fm.copyItem(at: src, to: dst)
             copied += 1
-            copiedFiles.append((dst, rel))
+            if copied % 50 == 0 {
+                log("скопировано файлов Sileo: \(copied)…")
+            }
         }
         if setRootOwnership {
-            // Меняем владельца только у скопированных файлов Sileo, не обходя
-            // тысячи файлов уже установленного Procursus bootstrap.
-            var owned = 0
-            var skipped = 0
-            for (destination, relative) in copiedFiles {
-                var ownerError: NSString?
-                if RPKSetFileOwner(destination.path, 0, 0, &ownerError) {
-                    owned += 1
-                } else {
-                    skipped += 1
-                    if skipped <= 3 {
-                        let ownerText = ownerError.map { $0 as String } ?? "?"
-                        log("Владелец \(relative) не изменён: \(ownerText)")
-                    }
-                }
-            }
-            log("Владелец root:wheel установлен для \(owned) файлов" + (skipped > 0 ? ", пропущено \(skipped)" : ""))
+            // Смена владельца через APFS fsnode (kernel R/W) отключена: запись в
+            // fsnode не нужна для запуска Sileo из /var/jb и исключает ещё одну
+            // рискованную запись в структуры ядра. Файлы остаются mobile.
+            log("Владелец файлов оставлен mobile: смена через APFS fsnode отключена")
         }
         log("скопировано файлов в \(targetRoot.path): \(copied)")
         return copied
