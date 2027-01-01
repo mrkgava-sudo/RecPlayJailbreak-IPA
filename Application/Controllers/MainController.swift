@@ -180,23 +180,7 @@ final class BlueDotMeshBackgroundView: UIView {
 final class MainController: UIViewController {
     private let jailbreakManager: JailbreakManager
 
-    private let scrollView = UIScrollView()
-    private let stackView: UIStackView = {
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 14
-        stack.alignment = .fill
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        return stack
-    }()
-
     private let backgroundView = BlueDotMeshBackgroundView()
-    private let statusView = JailbreakStatusView()
-    private let deviceInfoCard = DeviceInfoCard()
-    private let warningCard = GlassCardView()
-    private let logCard = GlassCardView()
-    private let creditsCard = GlassCardView()
-
     private lazy var jailbreakButton: UIButton = makeGlassButton(
         title: "Jailbreak",
         symbol: "lock.open.fill",
@@ -204,87 +188,6 @@ final class MainController: UIViewController {
         prominent: true,
         action: #selector(jailbreakTapped(_:))
     )
-    private lazy var statusButton: UIButton = makeGlassButton(
-        title: "Состояние",
-        symbol: "speedometer",
-        tint: .systemPurple,
-        action: #selector(statusTapped(_:))
-    )
-    private lazy var readOnlyButton: UIButton = makeGlassButton(
-        title: "Read-only",
-        symbol: "memorychip",
-        tint: .systemTeal,
-        action: #selector(readOnlyTapped(_:))
-    )
-    private lazy var verifyButton: UIButton = makeGlassButton(
-        title: "Проверить ядро",
-        symbol: "checkmark.seal",
-        tint: .systemBlue,
-        action: #selector(verifyTapped(_:))
-    )
-    private lazy var bootstrapButton: UIButton = makeGlassButton(
-        title: "Проверить /var/jb",
-        symbol: "shippingbox",
-        tint: .systemIndigo,
-        action: #selector(bootstrapTapped(_:))
-    )
-    private lazy var removeJailbreakButton: UIButton = makeGlassButton(
-        title: "Удалить джейлбрейк",
-        symbol: "trash",
-        tint: .systemRed,
-        action: #selector(removeJailbreakTapped(_:))
-    )
-    private lazy var shareLogsButton: UIButton = makeGlassButton(
-        title: "Поделиться",
-        symbol: "square.and.arrow.up",
-        tint: .secondaryLabel,
-        action: #selector(shareLogsTapped(_:))
-    )
-    private lazy var clearLogsButton: UIButton = makeGlassButton(
-        title: "Очистить",
-        symbol: "trash",
-        tint: .secondaryLabel,
-        action: #selector(clearLogsTapped(_:))
-    )
-
-    private let warningLabel: UILabel = {
-        let label = UILabel()
-        label.font = .systemFont(ofSize: 12, weight: .regular)
-        label.textColor = .secondaryLabel
-        label.numberOfLines = 0
-        label.text = "ВАЖНО:\n" +
-            "• Поддерживается только iOS 27.0–27.2.1 (уязвимость исправлена в iOS 27.3 beta 1, 24C5037i).\n" +
-            "• Первый холодный запуск требует Wi‑Fi: Terminus скачивает точный kernelcache и строит модели ANE. Обычное время — от десятков секунд до нескольких минут (не сворачивайте экран и не закрывайте приложение).\n" +
-            "• При уходе приложения в фон сессия ядра корректно завершается через krw_deinit автоматически.\n" +
-            "• Кнопка Jailbreak ставит Procursus bootstrap, Sileo и добавляет их cdhash в trust cache; внедрение твиков пока не выполняется."
-        return label
-    }()
-
-    private let logTextView: UITextView = {
-        let tv = UITextView()
-        tv.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        tv.isEditable = false
-        tv.isSelectable = true
-        tv.alwaysBounceVertical = true
-        tv.backgroundColor = .clear
-        tv.textContainerInset = UIEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
-        tv.translatesAutoresizingMaskIntoConstraints = false
-        return tv
-    }()
-
-    private let creditsTextView: UITextView = {
-        let tv = UITextView()
-        tv.isEditable = false
-        tv.isSelectable = true
-        tv.isScrollEnabled = false
-        tv.backgroundColor = .clear
-        tv.textContainerInset = .zero
-        tv.textContainer.lineFragmentPadding = 0
-        tv.linkTextAttributes = [.foregroundColor: UIColor.systemBlue]
-        tv.translatesAutoresizingMaskIntoConstraints = false
-        return tv
-    }()
-
     private var statusTimer: Timer?
     private var lastUnsupportedState: Bool?
     private var isRemovingJailbreak = false
@@ -364,14 +267,6 @@ final class MainController: UIViewController {
             backgroundView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         setupLayout()
-
-        creditsTextView.attributedText = makeCreditsText()
-        logTextView.text = DiagnosticsManager.shared.getLogs().joined(separator: "\n")
-        DiagnosticsManager.shared.onLog = { [weak self] entry in
-            DispatchQueue.main.async {
-                self?.appendLogLine(entry)
-            }
-        }
 
         refreshPassiveStatus()
         updateButtons(busy: jailbreakManager.isBusy)
@@ -529,18 +424,8 @@ final class MainController: UIViewController {
     /// Только пассивное чтение krw_is_ready() — никогда не вызывает krw_init.
     func refreshPassiveStatus() {
         let profile = jailbreakManager.backend.getDeviceProfile()
-        deviceInfoCard.configure(profile: profile)
         heroDeviceLabel.text = "\(profile.machine) · iOS \(profile.iOSVersion) (\(profile.buildNumber))"
         updateJailbreakButton(profile: profile)
-
-        guard !jailbreakManager.isBusy else { return }
-        let ready = jailbreakManager.backend.isKernelReady
-        statusView.configure(
-            isJailbroken: ready,
-            iOSVersion: profile.iOSVersion,
-            buildNumber: profile.buildNumber,
-            compatibilityText: profile.compatibility.localizedTitle
-        )
     }
 
     private func updateJailbreakButton(profile: DeviceProfile) {
@@ -580,13 +465,8 @@ final class MainController: UIViewController {
     }
 
     private func appendLogLine(_ line: String) {
-        if logTextView.text.isEmpty {
-            logTextView.text = line
-        } else {
-            logTextView.text.append("\n\(line)")
-        }
-        let bottom = NSRange(location: max(0, logTextView.text.count - 1), length: 1)
-        logTextView.scrollRangeToVisible(bottom)
+        // Журнал пишется на диск DiagnosticsManager; на главном экране лог не показывается.
+        _ = line
     }
 
     private func showAlert(title: String, message: String) {
@@ -717,7 +597,6 @@ final class MainController: UIViewController {
 
     @objc private func clearLogsTapped(_ sender: UIButton) {
         DiagnosticsManager.shared.clearLogs()
-        logTextView.text = ""
     }
 }
 
@@ -908,25 +787,6 @@ final class SileoInstallerViewController: UIViewController {
     private var stageRows: [Int: JailbreakStageRowView] = [:]
     private var currentRunningStage: Int?
 
-    private let stackView: UIStackView = {
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 14
-        stack.alignment = .fill
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        return stack
-    }()
-
-    private let infoCard = GlassCardView()
-    private let stepsCard = GlassCardView()
-
-    private let stepContentView = UIView()
-    private let stepCaptionLabel = UILabel()
-    private let stepIconView = UIImageView()
-    private let stepTitleLabel = UILabel()
-    private let stepDetailLabel = UILabel()
-    private let stepProgressView = UIProgressView(progressViewStyle: .bar)
-
     private var stepStates: [Int: StepState] = [:]
     private var stepDetails: [Int: String] = [:]
     private var displayedStage: SileoInstallStage?
@@ -936,14 +796,16 @@ final class SileoInstallerViewController: UIViewController {
     private let autoStart: Bool
     private var didAutoStart = false
     private var kernelWaitTimer: Timer?
+    private var didLogFirstStage = false
+    private var footerRow: UIStackView?
 
     private let resultLabel: UILabel = {
         let label = UILabel()
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .secondaryLabel
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = UIColor(red: 0.12, green: 0.36, blue: 0.22, alpha: 0.78)
         label.numberOfLines = 0
         label.textAlignment = .center
-        label.text = "Terminus → Procursus bootstrap → Sileo \(SileoInstaller.packageVersion) → trust cache"
+        label.text = "Procursus bootstrap · Sileo \(SileoInstaller.packageVersion)"
         return label
     }()
 
@@ -1223,12 +1085,25 @@ final class SileoInstallerViewController: UIViewController {
         }
     }
 
+    private func ensureFooterRow() -> UIStackView {
+        if let existing = footerRow { return existing }
+        let row = UIStackView(arrangedSubviews: [packagesButton, checkInstallButton, shareLogButton])
+        row.axis = .horizontal
+        row.spacing = 8
+        row.distribution = .fillEqually
+        footerRow = row
+        return row
+    }
+
     private func setStep(_ stage: SileoInstallStage, state: StepState, detail: String? = nil) {
         let text = detail ?? defaultDetail(for: state)
         let raw = stage.rawValue
         stepStates[raw] = state
         stepDetails[raw] = text
 
+        if !didLogFirstStage && state == .running {
+            didLogFirstStage = true
+        }
         switch state {
         case .idle:
             if let row = stageRows.removeValue(forKey: raw) {
@@ -1252,8 +1127,9 @@ final class SileoInstallerViewController: UIViewController {
             let row = JailbreakStageRowView(title: stageRailTitle(stage), detail: text)
             row.applyRunning(detail: text)
             row.alpha = 0
-            row.transform = CGAffineTransform(translationX: 0, y: 72)
-                .scaledBy(x: 0.94, y: 0.94)
+            let emergeOffset = max(140, view.bounds.height * 0.55)
+            row.transform = CGAffineTransform(translationX: 0, y: emergeOffset)
+                .scaledBy(x: 0.92, y: 0.92)
             stageRows[raw] = row
             currentRunningStage = raw
             stageListView.insertArrangedSubview(row, at: 0)
@@ -1298,139 +1174,6 @@ final class SileoInstallerViewController: UIViewController {
                 row.alpha = max(0.30, 0.58 - CGFloat(index) * 0.045)
             }
         }
-    }
-
-    private func schedulePresentation(stage: SileoInstallStage, state: StepState,
-                                      detail: String, delay: TimeInterval) {
-        transitionWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            self.transitionWorkItem = nil
-            self.present(stage: stage, state: state, detail: detail)
-        }
-        transitionWorkItem = work
-        if delay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        } else {
-            work.perform()
-        }
-    }
-
-    private func present(stage: SileoInstallStage, state: StepState, detail: String) {
-        if displayedStage == stage && displayedState == state {
-            updateDetailOnly(detail)
-            return
-        }
-        if state == .running { HapticFeedback.stepStarted() }
-        if state == .failed { HapticFeedback.errorOccurred() }
-
-        let animateIn: () -> Void = { [weak self] in
-            guard let self = self else { return }
-            self.applyShowcase(stage: stage, state: state, detail: detail)
-            self.stepContentView.transform = CGAffineTransform(translationX: 0, y: 16)
-                .scaledBy(x: 0.96, y: 0.96)
-            UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.82,
-                           initialSpringVelocity: 0.35, options: [.allowUserInteraction]) {
-                self.stepContentView.alpha = 1
-                self.stepContentView.transform = .identity
-            }
-        }
-
-        if displayedStage == nil || stepContentView.alpha < 0.05 {
-            applyShowcase(stage: stage, state: state, detail: detail)
-            stepContentView.alpha = 0
-            stepContentView.transform = CGAffineTransform(translationX: 0, y: 16)
-                .scaledBy(x: 0.96, y: 0.96)
-            UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.82,
-                           initialSpringVelocity: 0.35, options: [.allowUserInteraction]) {
-                self.stepContentView.alpha = 1
-                self.stepContentView.transform = .identity
-            }
-        } else {
-            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseIn, .allowUserInteraction]) {
-                self.stepContentView.alpha = 0
-                self.stepContentView.transform = CGAffineTransform(translationX: 0, y: -14)
-                    .scaledBy(x: 0.96, y: 0.96)
-            } completion: { _ in
-                animateIn()
-            }
-        }
-    }
-
-    private func applyShowcase(stage: SileoInstallStage, state: StepState, detail: String) {
-        displayedStage = stage
-        displayedState = state
-        stepIconView.layer.removeAnimation(forKey: "pulse")
-        let symbol: String
-        let tint: UIColor
-        let stateWord: String
-        switch state {
-        case .idle:
-            symbol = "circle"
-            tint = .secondaryLabel
-            stateWord = "ОЖИДАНИЕ"
-        case .running:
-            symbol = "circle.dotted"
-            tint = .systemCyan
-            stateWord = "ВЫПОЛНЯЕТСЯ"
-        case .done:
-            symbol = "checkmark.circle.fill"
-            tint = .systemGreen
-            stateWord = "ГОТОВО"
-        case .failed:
-            symbol = "xmark.octagon.fill"
-            tint = .systemRed
-            stateWord = "ОШИБКА"
-        }
-        stepIconView.image = UIImage(systemName: symbol)
-        stepIconView.tintColor = tint
-        stepCaptionLabel.text = "ШАГ \(stage.rawValue + 1) ИЗ \(SileoInstallStage.allCases.count) · \(stateWord)"
-        stepCaptionLabel.textColor = state == .failed ? .systemRed : .secondaryLabel
-        stepTitleLabel.text = stage.title
-        stepDetailLabel.text = detail
-        stepDetailLabel.textColor = state == .failed ? .systemRed : .secondaryLabel
-
-        if state == .running {
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = 1.0
-            pulse.toValue = 0.45
-            pulse.duration = 0.7
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            stepIconView.layer.add(pulse, forKey: "pulse")
-        }
-        if let fraction = progressFraction(from: detail) {
-            stepProgressView.isHidden = false
-            stepProgressView.setProgress(fraction, animated: true)
-        } else if state == .done {
-            stepProgressView.isHidden = false
-            stepProgressView.setProgress(1.0, animated: true)
-        } else {
-            stepProgressView.isHidden = true
-        }
-    }
-
-    private func updateDetailOnly(_ detail: String) {
-        stepDetailLabel.text = detail
-        if let fraction = progressFraction(from: detail) {
-            stepProgressView.isHidden = false
-            stepProgressView.setProgress(fraction, animated: true)
-        }
-    }
-
-    private func progressFraction(from detail: String) -> Float? {
-        guard let percentIndex = detail.firstIndex(of: "%") else { return nil }
-        let prefix = detail[..<percentIndex]
-        var numberText = ""
-        for ch in prefix.reversed() {
-            if ch.isNumber {
-                numberText = String(ch) + numberText
-            } else {
-                break
-            }
-        }
-        guard let value = Float(numberText) else { return nil }
-        return max(0, min(1, value / 100))
     }
 
     private func refreshKernelStep() {
@@ -1645,10 +1388,10 @@ final class SileoInstallerViewController: UIViewController {
         guard !isInstalling else { return }
         isInstalling = true
         installButton.isEnabled = false
-        for stage in SileoInstallStage.allCases {
+        for stage in SileoInstallStage.allCases where stage != .kernel {
             setStep(stage, state: .idle)
         }
-        resultLabel.textColor = .secondaryLabel
+        resultLabel.textColor = UIColor(red: 0.10, green: 0.34, blue: 0.20, alpha: 0.86)
         resultLabel.text = "Установка Sileo \(SileoInstaller.packageVersion)…"
 
         // Скачивание и распаковка не требуют сессии ядра; сессия нужна только
@@ -1677,7 +1420,7 @@ final class SileoInstallerViewController: UIViewController {
             config.title = "Jailbreak"
             installButton.configuration = config
         }
-        installButton.isEnabled = true
+        installButton.isEnabled = !isCheckingInstallation
     }
 
     /// Продолжение после сбоя: Sileo.app уже установлен — пропускаем загрузку и
