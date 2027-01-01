@@ -78,9 +78,9 @@ RecPlayJailbreak — самостоятельное приложение для 
 
 - `Backend/SystemManager/SystemManager.swift` — системная информация, контекст устройства и временное повышение прав через kernel R/W;
 - `Bootstrap/BootstrapManager/BootstrapManager.swift` — проверка rootless-окружения и встроенный установщик (загрузка Procursus bootstrap 1900 с проверкой SHA-256 и `tar.zst` → tar, загрузка официального `.deb` Sileo 2.5.1 с проверкой SHA-256, разбор ar/control, распаковка `data.tar.xz`/`.zst`/`.gz`/`.tar`, раскладка в `/var/jb` или `Documents/jbroot`, респринг SpringBoard);
-- `Security/TrustManager/TrustManager.swift` — контур доверия и проверки подписей;
-- `Packages/PackageManager/PackageModel.swift` — модели пакетов и менеджер пакетов;
-- `Tweaks/InjectionFramework/Tweak.swift` — модели твиков и точка интеграции инъекции;
+- `Security/TrustManager/TrustManager.swift` — контур доверия, проверка подписей и cdhash Mach-O (CodeDirectory);
+- `Packages/PackageManager/PackageModel.swift` — модели пакетов и менеджер пакетов (.deb);
+- `Tweaks/InjectionFramework/Tweak.swift` — модели твиков и `TweakInjector`: копия dylib в bootstrap, cdhash в trust cache ядра, внедрение через `DYLD_INSERT_LIBRARIES` launchd (глобально или на время запуска выбранного процесса), реестр и честный статус;
 - `Application/Diagnostics/Diagnostics.swift` — потокобезопасный журнал событий и экспорт логов через системное меню «Поделиться».
 
 ---
@@ -94,7 +94,20 @@ RecPlayJailbreak — самостоятельное приложение для 
 - независимая верификация доступа: чтение первых 32 байт заголовка Mach-O ядра с проверкой магического числа `MH_MAGIC_64` (`cf fa ed fe`) и архитектуры `CPU_TYPE_ARM64`;
 - полноценная телеметрия и выгрузка диагностического лога.
 
-Установщик умеет писать в `/var/jb` из sandbox приложения: через kernel R/W временно открывается доступ к `/private/var` (расширение sandbox и правка APFS fsnode для создания каталога), а как резервный путь используется временная подмена `ucred` процесса на `ucred` launchd. Установщик скачивает и раскладывает rootless Procursus bootstrap (`1900`: dpkg, apt, coreutils) и Sileo 2.5.1, а после перезагрузки предлагает запустить Terminus прямо из экрана установки, чтобы файлы попали в `/var/jb`. Обход AMFI / trust cache и запуск установленных из `/var/jb` бинарников (Sileo, dpkg), менеджер пакетов и инъекция твиков (ElleKit) относятся к последующим этапам и в эту сборку не включены. Соответствующие кнопки интерфейса явно сообщают о текущей стадии проекта и не имитируют установку пакетов.
+Установщик умеет писать в `/var/jb` из sandbox приложения: через kernel R/W временно открывается доступ к `/private/var` (расширение sandbox и правка APFS fsnode для создания каталога), а как резервный путь используется временная подмена `ucred` процесса на `ucred` launchd. Установщик скачивает и раскладывает rootless Procursus bootstrap (`1900`: dpkg, apt, coreutils) и Sileo 2.5.1, а после перезагрузки предлагает запустить Terminus прямо из экрана установки, чтобы файлы попали в `/var/jb`. Запуск установленных из `/var/jb` бинарников (Sileo, dpkg) по-прежнему требует отдельного добавления их cdhash в trust cache и относится к следующему этапу.
+
+### Внедрение твиков
+
+На главном экране есть кнопка «Твики». Менеджер твиков работает по-настоящему, без имитации:
+
+- импортирует подписанный `.dylib` (arm64/arm64e, `LC_CODE_SIGNATURE` + CodeDirectory) из Files, показывает идентификатор и cdhash;
+- копирует dylib в `/var/jb/usr/lib/RecPlayTweaks` (или в `Documents/jbroot/usr/lib/RecPlayTweaks`) и проверяет размер записанного файла;
+- добавляет cdhash dylib в trust cache ядра через kernel R/W (`KernelTrustCache`: поиск таблицы trust cache по символам/указателям, запись с обратным чтением и откатом);
+- настраивает внедрение через `DYLD_INSERT_LIBRARIES`: для глобального твика — `launchctl setenv` (все процессы launchd), для выбранного приложения (CFBundleIdentifier) — переменная выставляется только на время запуска процесса через LaunchServices и затем возвращается обратно;
+- показывает список твиков с переключателями включения и честный статус: наличие файла в bootstrap, подтверждение cdhash в trust cache (только при активной сессии Terminus), содержимое `DYLD_INSERT_LIBRARIES`, запущен ли целевой процесс. Факт загрузки dylib внутри чужого процесса не проверяется;
+- после ребута/респринга trust cache и переменная launchd теряются: при нажатии Start Terminus приложение заново добавляет cdhash включённых твиков в trust cache и восстанавливает переменную (итог пишется в лог), а кнопка «Применить» в списке повторяет это вручную.
+
+Ограничение: на стоковом устройстве без обхода AMFI / trust cache установленный Sileo может не запуститься даже после респринга — это следующий этап. Если sandbox-escape не сработал, установщик честно раскладывает файлы в `Documents/jbroot` и сообщает причину в интерфейсе и логе.
 
 ### Встроенный установщик Sileo
 
@@ -107,6 +120,8 @@ RecPlayJailbreak — самостоятельное приложение для 
 - копирует файлы в `/var/jb` (с временным sandbox-escape через kernel R/W и выставлением владельца root:wheel файлов Sileo), а если каталог всё равно недоступен — в резервный `Documents/jbroot` (виден в Files), затем регистрирует `Sileo.app` в LaunchServices (аналог uicache) и отправляет запрос респринга SpringBoard через `SBSRelaunchAction` / `FBSSystemService` (динамическая загрузка приватных фреймворков через `dlopen`).
 
 Важное ограничение: на стоковом устройстве без обхода AMFI / trust cache установленный Sileo может не запуститься даже после респринга — это следующий этап. Если sandbox-escape не сработал, установщик честно раскладывает файлы в `Documents/jbroot` и сообщает причину в интерфейсе и логе.
+
+После перезагрузки iPhone сессия Terminus и регистрация приложений из `/var/jb` в LaunchServices не сохраняются (сами файлы в `/var/jb` остаются на диске). Откройте RecPlayJailbreak и снова нажмите **Start Terminus**: приложение повторно зарегистрирует `Sileo.app` в LaunchServices и предложит кнопку **«Респринг SpringBoard»**, чтобы иконка Sileo вернулась. Код-пароль устройства отключать для этого не нужно. Для запуска Sileo по-прежнему нужен обход AMFI / trust cache (следующий этап).
 
 ---
 
@@ -253,7 +268,7 @@ plumesign account login -u "ваш_apple_id@example.com"
 
 7. **Установка Sileo.** Нажмите «Установить Sileo» на главном экране. Если сессия Terminus ещё не запущена, установщик предложит запустить её (без неё файлы попадут только в `Documents/jbroot`). Установщик скачает Procursus bootstrap и Sileo 2.5.1, разложит их в `/var/jb` через sandbox-escape на kernel R/W, зарегистрирует `Sileo.app` в LaunchServices и отправит респринг. Запуск Sileo из `/var/jb` требует обхода AMFI / trust cache — это следующий этап, поэтому после респринга иконка может появиться, но запуск пока не гарантируется.
 
-Кнопки доверия пакетов и твиков пока сообщают о текущем этапе проекта; для запуска установленных из `/var/jb` бинарников нужен обход AMFI / trust cache.
+8. **Твики.** Нажмите «Твики», импортируйте подписанный `.dylib` из Files, выберите целевое приложение (или оставьте поле пустым для всех процессов) и нажмите «Установить и включить». Для добавления cdhash в trust cache и установки `DYLD_INSERT_LIBRARIES` должна быть активна сессия Terminus. После ребута или респринга снова нажмите Start Terminus — включённые твики применяются заново; статус каждого твика проверяется заново при открытии экрана. Для запуска установленных из `/var/jb` бинарников (Sileo, dpkg) нужен обход AMFI / trust cache — это следующий этап.
 
 ---
 
@@ -283,7 +298,7 @@ RecPlayJailbreak/
 ├── Bootstrap/BootstrapManager/          # Проверка /var/jb и установщик Sileo (BootstrapManager.swift)
 ├── Packages/PackageManager/             # Модели пакетов (PackageModel.swift)
 ├── Security/TrustManager/               # Контур доверия (TrustManager.swift)
-├── Tweaks/InjectionFramework/           # Модели твиков (Tweak.swift)
+├── Tweaks/InjectionFramework/           # Модели твиков и TweakInjector (Tweak.swift)
 ├── krw_bridge.h / krw_bridge.m          # Мост Swift <-> Objective-C/C: 11 функций RPJ*, коллбек логов
 ├── Bridging-Header.h                    # Объявления моста для компилятора Swift
 ├── Info.plist                           # UIApplicationSceneManifest, UILaunchScreen, сцена Default Configuration

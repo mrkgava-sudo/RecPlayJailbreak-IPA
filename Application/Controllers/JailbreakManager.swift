@@ -128,14 +128,21 @@ final class JailbreakManager {
         }
     }
 
-    /// Честный ответ по твикам: kernel write сам по себе НЕ внедряет dylib в процесс.
-    /// Для твиков нужны trust cache / подпись, запуск потоков в чужом процессе
-    /// (аналог ElleKit + Dopamine injection) — в текущей сборке этого компонента нет.
+    /// Реальная активация твика через TweakInjector: dylib копируется в bootstrap
+    /// (/var/jb/usr/lib/RecPlayTweaks), cdhash добавляется в trust cache ядра
+    /// через kernel R/W, затем настраивается внедрение DYLD_INSERT_LIBRARIES
+    /// (глобально в launchd или на время запуска выбранного процесса).
+    /// Без dylib, подписи Mach-O, bootstrap или сессии Terminus честно возвращает
+    /// false и точную причину в lastTweakErrorMessage.
     func installTweak(_ tweak: Tweak, completion: @escaping (Bool) -> Void) {
-        lastTweakErrorMessage = JailbreakError.tweakInjectionUnavailable.localizedDescription +
-            " Твик «\(tweak.name)» (\(tweak.bundleIdentifier)) не активирован."
-        DiagnosticsManager.shared.log("[Tweaks] \(lastTweakErrorMessage ?? "")")
-        onMain { completion(false) }
+        TweakInjector.activate(tweak: tweak) { [weak self] success, message in
+            guard let self = self else {
+                completion(success)
+                return
+            }
+            self.lastTweakErrorMessage = success ? nil : message
+            self.onMain { completion(success) }
+        }
     }
 
     func trustComponent(identity: String, signature: Data) -> Bool {

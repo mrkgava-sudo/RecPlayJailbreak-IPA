@@ -30,7 +30,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         application.isIdleTimerDisabled = true
-        DiagnosticsManager.shared.log("RecPlay Jailbreak запущен. Ожидание Start (krw_init не вызывался).")
+        let uptime = Int(ProcessInfo.processInfo.systemUptime)
+        DiagnosticsManager.shared.log("RecPlay Jailbreak запущен (аптайм устройства \(uptime) с). Ожидание Start (krw_init не вызывался).")
         _ = sharedJailbreakManager()
         return true
     }
@@ -63,10 +64,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// с не восстановленной очередью сокета (риск kernel panic).
     func performBackgroundKernelCleanup() {
         guard let manager = jailbreakManager else { return }
-        guard manager.isKernelAccessActive || manager.isBusy else { return }
-
         let application = UIApplication.shared
-        DiagnosticsManager.shared.log("Сцена переходит в фон: запускаю krw_deinit для безопасности ядра.")
 
         let lock = NSLock()
         var taskID: UIBackgroundTaskIdentifier = .invalid
@@ -96,8 +94,21 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             }
         }
 
-        manager.stopKernelAccess { _ in
-            endTask()
+        // Всё в фоне: krw_init/krw_deinit держат глобальный мьютекс Terminus, и
+        // синхронный вызов krw_is_ready() на главном потоке (особенно в фоне,
+        // где watchdog короткий) убивал приложение посреди инициализации.
+        DispatchQueue.global(qos: .userInitiated).async {
+            while KernelActivityGate.shared.isActive {
+                usleep(100_000)
+            }
+            guard manager.isKernelAccessActive || manager.isBusy else {
+                endTask()
+                return
+            }
+            DiagnosticsManager.shared.log("Сцена переходит в фон: запускаю krw_deinit для безопасности ядра.")
+            manager.stopKernelAccess { _ in
+                endTask()
+            }
         }
     }
 

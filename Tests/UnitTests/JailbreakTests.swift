@@ -865,4 +865,267 @@ final class JailbreakTests: XCTestCase {
         XCTAssertNil(SileoInstaller.unzstd([UInt8](data.prefix(12))))
         XCTAssertNil(SileoInstaller.unzstd([0x28, 0xB5, 0x2F, 0xFD]))
     }
+
+    // 21. Менеджер пакетов: разбор control .deb, Depends, resolveInstallOrder и распаковка
+    func testPackageManagerControlDependenciesAndUnpack() throws {
+        // Depends: версии в скобках отбрасываются, альтернативы сохраняются
+        let clauses = PackageManager.dependencyClauses(from: "firmware (>= 11.0), coreutils (>= 8.30-1) | busybox, dpkg")
+        XCTAssertEqual(clauses, [["firmware"], ["coreutils", "busybox"], ["dpkg"]])
+        XCTAssertTrue(PackageManager.dependencyClauses(from: "").isEmpty)
+
+        // dpkg status: учитываются только установленные пакеты bootstrap
+        let statusText = "Package: dpkg\nVersion: 1.22\nStatus: install ok installed\n\nPackage: apt\nVersion: 2.7\nStatus: deinstall ok config-files\n"
+        let dpkgStatus = PackageManager.parseDpkgStatus(statusText)
+        XCTAssertEqual(dpkgStatus["dpkg"]?.version, "1.22")
+        XCTAssertEqual(dpkgStatus["dpkg"]?.isInstalled, true)
+        XCTAssertNil(dpkgStatus["apt"])
+
+        // Тестовый .deb: control.tar + data.tar с двумя файлами
+        let controlText = "Package: com.example.demo\nName: Demo\nVersion: 1.2.3\nArchitecture: iphoneos-arm64\nDepends: firmware (>= 11.0), coreutils | busybox, dpkg\n"
+        var controlTar = Data()
+        controlTar.append(makeTarEntry(name: "./control", type: 0x30,
+                                       payload: Data(controlText.utf8), mode: 0o644))
+        controlTar.append(Data(repeating: 0, count: 1024))
+
+        let dataText = Data("hello from demo deb\n".utf8)
+        let toolText = Data("#!/bin/sh\necho demo\n".utf8)
+        var dataTar = Data()
+        dataTar.append(makeTarEntry(name: "./var/jb/usr/share/demo/hello.txt", type: 0x30,
+                                    payload: dataText, mode: 0o644))
+        dataTar.append(makeTarEntry(name: "./var/jb/usr/bin/demo-tool", type: 0x30,
+                                    payload: toolText, mode: 0o755))
+        dataTar.append(Data(repeating: 0, count: 1024))
+
+        let deb = makeArArchive([
+            ("debian-binary", Data("2.0\n".utf8)),
+            ("control.tar", controlTar),
+            ("data.tar", dataTar),
+        ])
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("package-manager-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let debURL = dir.appendingPathComponent("demo.deb")
+        try deb.write(to: debURL)
+
+        let (info, parseError) = PackageManager.debInfo(from: debURL)
+        XCTAssertNil(parseError)
+        let unwrapped = try XCTUnwrap(info)
+        XCTAssertEqual(unwrapped.id, "com.example.demo")
+        XCTAssertEqual(unwrapped.name, "Demo")
+        XCTAssertEqual(unwrapped.version, "1.2.3")
+        XCTAssertEqual(unwrapped.architecture, "iphoneos-arm64")
+        XCTAssertEqual(unwrapped.dependsClauses, [["firmware"], ["coreutils", "busybox"], ["dpkg"]])
+
+        // Установленная альтернатива (busybox) выбирается вместо coreutils,
+        // отсутствующая firmware честно попадает в missing.
+        let installed: [String: Package] = [
+            "dpkg": Package(id: "dpkg", name: "dpkg", version: "1.22", source: "dpkg", isInstalled: true),
+            "busybox": Package(id: "busybox", name: "busybox", version: "1.36", source: "dpkg", isInstalled: true),
+        ]
+        let blocked = PackageManager.resolveDependencies(for: unwrapped, installed: installed)
+        XCTAssertNotNil(blocked.error)
+        XCTAssertTrue(blocked.missing.contains("firmware"))
+        XCTAssertFalse(blocked.missing.contains("coreutils"))
+        XCTAssertFalse(blocked.missing.contains("busybox"))
+
+        var complete = installed
+        complete["firmware"] = Package(id: "firmware", name: "firmware", version: "1.0",
+                                       source: "dpkg", isInstalled: true)
+        let resolved = PackageManager.resolveDependencies(for: unwrapped, installed: complete)
+        XCTAssertNil(resolved.error)
+        let order = try XCTUnwrap(resolved.order)
+        XCTAssertEqual(order.last, "com.example.demo")
+        XCTAssertTrue(order.contains("firmware"))
+        XCTAssertTrue(order.contains("busybox"))
+        XCTAssertFalse(order.contains("coreutils"))
+        if let rootIndex = order.firstIndex(of: "com.example.demo") {
+            XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: "firmware")), rootIndex)
+            XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: "dpkg")), rootIndex)
+        }
+
+        // Распаковка data.tar движком SileoInstaller в staging
+        let staging = dir.appendingPathComponent("staging", isDirectory: true)
+        let files = try PackageManager.unpackData(from: debURL, into: staging, log: { _ in })
+        XCTAssertEqual(files, 2)
+        let hello = staging.appendingPathComponent("usr/share/demo/hello.txt")
+        XCTAssertEqual(try Data(contentsOf: hello), dataText)
+        let tool = staging.appendingPathComponent("usr/bin/demo-tool")
+        XCTAssertEqual(try Data(contentsOf: tool), toolText)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: tool.path))
+
+        // Битый .deb без control.tar честно возвращает ошибку разбора
+        let brokenURL = dir.appendingPathComponent("broken.deb")
+        try makeArArchive([("debian-binary", Data("2.0\n".utf8))]).write(to: brokenURL)
+        let broken = PackageManager.debInfo(from: brokenURL)
+        XCTAssertNil(broken.info)
+        XCTAssertNotNil(broken.error)
+    }
+
+    // 22. TrustManager: проверка подписи Mach-O главного исполняемого файла .app-бандла
+    func testTrustManagerBundleExecutableVerification() throws {
+        func machO(withSignature: Bool) -> Data {
+            var bytes = [UInt8](repeating: 0, count: 64)
+            bytes[0] = 0xcf; bytes[1] = 0xfa; bytes[2] = 0xed; bytes[3] = 0xfe
+            bytes[16] = 1
+            bytes[20] = 16
+            if withSignature {
+                bytes[32] = 0x1d
+                bytes[36] = 16
+                bytes[40] = 48
+                bytes[44] = 16
+                bytes[48] = 0xfa; bytes[49] = 0xde; bytes[50] = 0x0c; bytes[51] = 0xc0
+            }
+            return Data(bytes)
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trust-bundle-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bundleURL = dir.appendingPathComponent("Sileo.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundleURL, withIntermediateDirectories: true)
+        let info: [String: Any] = ["CFBundleIdentifier": "org.coolstar.SileoStore",
+                                   "CFBundleExecutable": "Sileo"]
+        let infoData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try infoData.write(to: bundleURL.appendingPathComponent("Info.plist"))
+        try machO(withSignature: true).write(to: bundleURL.appendingPathComponent("Sileo"))
+
+        let valid = TrustManager.verifyBundleExecutable(atBundlePath: bundleURL.path)
+        XCTAssertTrue(valid.ok, valid.message)
+        XCTAssertTrue(valid.message.contains("LC_CODE_SIGNATURE"))
+        XCTAssertTrue(SileoLauncher.verifySignature(atBundlePath: bundleURL.path).ok)
+
+        try machO(withSignature: false).write(to: bundleURL.appendingPathComponent("Sileo"))
+        let unsigned = TrustManager.verifyBundleExecutable(atBundlePath: bundleURL.path)
+        XCTAssertFalse(unsigned.ok)
+        XCTAssertTrue(unsigned.message.contains("не содержит корректной встроенной подписи"))
+
+        let missing = TrustManager.verifyBundleExecutable(atBundlePath: dir.appendingPathComponent("Absent.app").path)
+        XCTAssertFalse(missing.ok)
+        XCTAssertTrue(missing.message.contains("CFBundleExecutable"))
+    }
+
+    // 23. TweakInjector: DYLD_INSERT_LIBRARIES, фильтр целей, имена, подпись Mach-O и реестр
+    func testTweakInjectorHelpersAndSignatureParsing() throws {
+        // Имя файла dylib: только безопасные символы и расширение .dylib
+        XCTAssertEqual(TweakInjector.sanitizeFileName("com.demo/tweak 1"), "com.demo_tweak_1.dylib")
+        XCTAssertEqual(TweakInjector.sanitizeFileName("libdemo.dylib"), "libdemo.dylib")
+        XCTAssertEqual(TweakInjector.sanitizeFileName("..."), "tweak.dylib")
+
+        // DYLD_INSERT_LIBRARIES: без дублей и пустых путей, обратный разбор
+        let value = TweakInjector.environmentValue(paths: ["/var/jb/a.dylib", "", "/var/jb/b.dylib", "/var/jb/a.dylib"])
+        XCTAssertEqual(value, "/var/jb/a.dylib:/var/jb/b.dylib")
+        XCTAssertEqual(TweakInjector.parseEnvironmentValue(value), ["/var/jb/a.dylib", "/var/jb/b.dylib"])
+        XCTAssertTrue(TweakInjector.parseEnvironmentValue(nil).isEmpty)
+
+        let formatter = ISO8601DateFormatter()
+        let date = formatter.date(from: "2027-01-01T00:00:00Z") ?? Date()
+        func record(_ id: String, target: String?, enabled: Bool) -> TweakInjector.Record {
+            return TweakInjector.Record(id: id, name: id, bundleIdentifier: "com.recplay.\(id)",
+                                        targetProcess: target, targetExecutable: nil, isEnabled: enabled,
+                                        installedPath: "/var/jb/usr/lib/RecPlayTweaks/\(id).dylib",
+                                        cdhash: "00", fileSize: 1, addedAt: date)
+        }
+        let records = [
+            record("global-on", target: nil, enabled: true),
+            record("global-off", target: nil, enabled: false),
+            record("sileo-on", target: "org.coolstar.SileoStore", enabled: true),
+            record("other-on", target: "com.example.other", enabled: true),
+        ]
+        // Глобальная переменная launchd получает только включённые глобальные твики
+        XCTAssertEqual(TweakInjector.paths(for: records, targetProcess: nil),
+                       ["/var/jb/usr/lib/RecPlayTweaks/global-on.dylib"])
+        // Запуск выбранного процесса: его твики + глобальные включённые
+        XCTAssertEqual(TweakInjector.paths(for: records, targetProcess: "org.coolstar.SileoStore"),
+                       ["/var/jb/usr/lib/RecPlayTweaks/global-on.dylib",
+                        "/var/jb/usr/lib/RecPlayTweaks/sileo-on.dylib"])
+        XCTAssertEqual(TweakInjector.paths(for: records, targetProcess: "ORG.COOLSTAR.SILEOSTORE").count, 2)
+
+        // Реестр твиков: JSON roundtrip сохраняет цель, cdhash и включение
+        let encoded = try TweakInjector.encodeRecords(records)
+        let decoded = TweakInjector.decodeRecords(encoded)
+        XCTAssertEqual(decoded.map { $0.id }, records.map { $0.id })
+        XCTAssertEqual(decoded.first { $0.id == "sileo-on" }?.targetProcess, "org.coolstar.SileoStore")
+        XCTAssertEqual(decoded.first { $0.id == "global-off" }?.isEnabled, false)
+        XCTAssertTrue(TweakInjector.decodeRecords(Data("broken".utf8)).isEmpty)
+
+        // CFBundleExecutable приложения по CFBundleIdentifier (для запуска выбранного процесса)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tweak-apps-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let appDir = dir.appendingPathComponent("Sileo.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleIdentifier": "org.coolstar.SileoStore",
+                                    "CFBundleExecutable": "Sileo",
+                                    "CFBundleDisplayName": "Sileo"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: appDir.appendingPathComponent("Info.plist"))
+        XCTAssertEqual(TweakInjector.executableName(bundleIdentifier: "org.coolstar.SileoStore", searchRoots: [dir.path]), "Sileo")
+        XCTAssertNil(TweakInjector.executableName(bundleIdentifier: "com.absent.app", searchRoots: [dir.path]))
+        let apps = TweakInjector.installedApps(searchRoots: [dir.path])
+        XCTAssertEqual(apps.count, 1)
+        XCTAssertEqual(apps.first?.bundleIdentifier, "org.coolstar.SileoStore")
+        XCTAssertEqual(apps.first?.executable, "Sileo")
+
+        // Подпись Mach-O: LC_CODE_SIGNATURE → SuperBlob → CodeDirectory и cdhash
+        func signedMachO(identifier: String) -> Data {
+            let identifierBytes = Array(identifier.utf8) + [0]
+            let cdLength = 44 + identifierBytes.count
+            let sigLength = 20 + cdLength // SuperBlob (12) + запись индекса (8) + CodeDirectory
+            var bytes = [UInt8](repeating: 0, count: 48 + sigLength)
+            // Заголовок Mach-O 64 (arm64e): magic, cputype, ncmds=1, sizeofcmds=16
+            bytes[0] = 0xcf; bytes[1] = 0xfa; bytes[2] = 0xed; bytes[3] = 0xfe
+            bytes[4] = 0x0c; bytes[5] = 0x00; bytes[6] = 0x00; bytes[7] = 0x01
+            bytes[16] = 1; bytes[20] = 16
+            // LC_CODE_SIGNATURE: cmd=0x1d, cmdsize=16, dataoff=48, datasize=sigLength
+            bytes[32] = 0x1d; bytes[36] = 16
+            let datasize = UInt32(sigLength)
+            bytes[40] = 48
+            bytes[44] = UInt8(datasize & 0xff); bytes[45] = UInt8((datasize >> 8) & 0xff)
+            bytes[46] = UInt8((datasize >> 16) & 0xff); bytes[47] = UInt8((datasize >> 24) & 0xff)
+            // SuperBlob: CSMAGIC_EMBEDDED_SIGNATURE (big-endian), length, count=1
+            let sigStart = 48
+            let blobLength = UInt32(12 + 8 + cdLength)
+            bytes[sigStart] = 0xfa; bytes[sigStart + 1] = 0xde
+            bytes[sigStart + 2] = 0x0c; bytes[sigStart + 3] = 0xc0
+            bytes[sigStart + 4] = UInt8((blobLength >> 24) & 0xff)
+            bytes[sigStart + 5] = UInt8((blobLength >> 16) & 0xff)
+            bytes[sigStart + 6] = UInt8((blobLength >> 8) & 0xff)
+            bytes[sigStart + 7] = UInt8(blobLength & 0xff)
+            bytes[sigStart + 11] = 1
+            // Индекс: slot type 0, offset 20 (от начала SuperBlob)
+            bytes[sigStart + 19] = 20
+            // CodeDirectory: magic FADE0C02, length, identOffset=44, hashSize=32, hashType=2 (SHA-256)
+            let cdStart = sigStart + 20
+            let cdLen = UInt32(cdLength)
+            bytes[cdStart] = 0xfa; bytes[cdStart + 1] = 0xde
+            bytes[cdStart + 2] = 0x0c; bytes[cdStart + 3] = 0x02
+            bytes[cdStart + 4] = UInt8((cdLen >> 24) & 0xff)
+            bytes[cdStart + 5] = UInt8((cdLen >> 16) & 0xff)
+            bytes[cdStart + 6] = UInt8((cdLen >> 8) & 0xff)
+            bytes[cdStart + 7] = UInt8(cdLen & 0xff)
+            bytes[cdStart + 23] = 44
+            bytes[cdStart + 36] = 32
+            bytes[cdStart + 37] = 2
+            for (index, byte) in identifierBytes.enumerated() {
+                bytes[cdStart + 44 + index] = byte
+            }
+            return Data(bytes)
+        }
+        let tweakDir = dir.appendingPathComponent("Tweak.dylib")
+        let unsignedData = Data([0xcf, 0xfa, 0xed, 0xfe]) + Data(repeating: 0, count: 60)
+        try unsignedData.write(to: tweakDir)
+        let unsignedInspection = TweakInjector.inspectDylib(at: tweakDir.path)
+        XCTAssertNil(unsignedInspection.info)
+        XCTAssertNotNil(unsignedInspection.error)
+
+        try signedMachO(identifier: "com.recplay.demo").write(to: tweakDir)
+        let inspection = TweakInjector.inspectDylib(at: tweakDir.path)
+        let info = try XCTUnwrap(inspection.info, inspection.error ?? "cdhash не вычислен")
+        XCTAssertEqual(info.identifier, "com.recplay.demo")
+        XCTAssertEqual(info.hashType, 2)
+        XCTAssertEqual(info.cdhash20.count, 20)
+        XCTAssertEqual(info.cdhash32.count, 32)
+        XCTAssertTrue(info.cdhash32.starts(with: info.cdhash20))
+        XCTAssertTrue(TweakInjector.inspectDylib(at: dir.appendingPathComponent("missing.dylib").path).error?.contains("не найден") ?? false)
+    }
 }
