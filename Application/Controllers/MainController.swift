@@ -211,6 +211,12 @@ final class MainController: UIViewController {
         tint: .systemPurple,
         action: #selector(statusTapped(_:))
     )
+    private lazy var readOnlyButton: UIButton = makeGlassButton(
+        title: "Read-only",
+        symbol: "memorychip",
+        tint: .systemTeal,
+        action: #selector(readOnlyTapped(_:))
+    )
     private lazy var verifyButton: UIButton = makeGlassButton(
         title: "Проверить ядро",
         symbol: "checkmark.seal",
@@ -477,6 +483,7 @@ final class MainController: UIViewController {
         stackView.addArrangedSubview(statusView)
         stackView.addArrangedSubview(jailbreakButton)
         stackView.addArrangedSubview(statusButton)
+        stackView.addArrangedSubview(readOnlyButton)
         stackView.addArrangedSubview(diagnosticsRow)
         stackView.addArrangedSubview(logsRow)
         stackView.addArrangedSubview(warningCard)
@@ -570,6 +577,12 @@ final class MainController: UIViewController {
 
     @objc private func statusTapped(_ sender: UIButton) {
         let controller = StatusDashboardViewController(jailbreakManager: jailbreakManager)
+        let navigation = UINavigationController(rootViewController: controller)
+        present(navigation, animated: true)
+    }
+
+    @objc private func readOnlyTapped(_ sender: UIButton) {
+        let controller = ReadOnlyDiagnosticsViewController(jailbreakManager: jailbreakManager)
         let navigation = UINavigationController(rootViewController: controller)
         present(navigation, animated: true)
     }
@@ -2384,6 +2397,349 @@ final class StatusDashboardViewController: UIViewController {
 }
 
 
+
+// MARK: - Read-only diagnostics screen
+// Экран «Read-only»: показывает read-only сегменты образов ядра (__TEXT,
+// __TEXT_EXEC, __DATA_CONST и т.п.) и кандидатов trust cache с меткой
+// writable / read-only. Данные берутся только из активной сессии Terminus.
+
+final class ReadOnlyDiagnosticsViewController: UIViewController {
+    private let jailbreakManager: JailbreakManager
+    private let scrollView = UIScrollView()
+    private let stackView: UIStackView = {
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.alignment = .fill
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
+    }()
+
+    private let headerCard = GlassCardView()
+    private let summaryLabel = UILabel()
+    private let detailLabel = UILabel()
+    private let resultsStack: UIStackView = {
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.alignment = .fill
+        return stack
+    }()
+    private let footerLabel = UILabel()
+
+    private lazy var refreshButton: UIButton = makeReadOnlyButton(
+        title: "Обновить",
+        symbol: "arrow.clockwise",
+        tint: .systemBlue,
+        prominent: true,
+        action: #selector(refreshTapped(_:))
+    )
+    private lazy var copyButton: UIButton = makeReadOnlyButton(
+        title: "Скопировать отчёт",
+        symbol: "doc.on.doc",
+        tint: .secondaryLabel,
+        prominent: false,
+        action: #selector(copyTapped(_:))
+    )
+
+    private var latestReport: String?
+    private var isRefreshing = false
+
+    init(jailbreakManager: JailbreakManager) {
+        self.jailbreakManager = jailbreakManager
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        self.jailbreakManager = JailbreakManager()
+        super.init(coder: coder)
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "Read-only"
+        view.backgroundColor = .systemBackground
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Закрыть", style: .plain,
+                                                            target: self, action: #selector(closeTapped))
+        setupLayout()
+        refresh()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refresh()
+    }
+
+    // MARK: - Layout
+
+    private func makeReadOnlyButton(title: String, symbol: String, tint: UIColor,
+                                    prominent: Bool, action: Selector) -> UIButton {
+        var config: UIButton.Configuration = prominent ? .prominentGlass() : .glass()
+        config.title = title
+        config.image = UIImage(systemName: symbol)
+        config.imagePadding = 10
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
+            return outgoing
+        }
+        let button = UIButton(type: .system)
+        button.configuration = config
+        button.tintColor = tint
+        button.addTarget(self, action: action, for: .touchUpInside)
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 54).isActive = true
+        return button
+    }
+
+    private func setupLayout() {
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.alwaysBounceVertical = true
+        view.addSubview(scrollView)
+        scrollView.addSubview(stackView)
+
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
+            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
+            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
+            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
+            stackView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
+        ])
+
+        let headerTitle = UILabel()
+        headerTitle.font = .systemFont(ofSize: 11, weight: .semibold)
+        headerTitle.textColor = .secondaryLabel
+        headerTitle.text = "ЗАЩИТА ПАМЯТИ ОТ ЗАПИСИ"
+
+        summaryLabel.font = .systemFont(ofSize: 20, weight: .bold)
+        summaryLabel.textColor = .label
+        summaryLabel.numberOfLines = 0
+        summaryLabel.text = "Проверка…"
+
+        detailLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        detailLabel.textColor = .secondaryLabel
+        detailLabel.numberOfLines = 0
+        detailLabel.text = "…"
+
+        let headerStack = UIStackView(arrangedSubviews: [headerTitle, summaryLabel, detailLabel])
+        headerStack.axis = .vertical
+        headerStack.spacing = 8
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        headerCard.contentView.addSubview(headerStack)
+        NSLayoutConstraint.activate([
+            headerStack.topAnchor.constraint(equalTo: headerCard.contentView.topAnchor, constant: 16),
+            headerStack.leadingAnchor.constraint(equalTo: headerCard.contentView.leadingAnchor, constant: 18),
+            headerStack.trailingAnchor.constraint(equalTo: headerCard.contentView.trailingAnchor, constant: -18),
+            headerStack.bottomAnchor.constraint(equalTo: headerCard.contentView.bottomAnchor, constant: -16),
+        ])
+
+        footerLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        footerLabel.textColor = .secondaryLabel
+        footerLabel.numberOfLines = 0
+        footerLabel.textAlignment = .center
+        footerLabel.text = "Проверка не выполнялась."
+
+        stackView.addArrangedSubview(headerCard)
+        stackView.addArrangedSubview(resultsStack)
+        stackView.addArrangedSubview(refreshButton)
+        stackView.addArrangedSubview(copyButton)
+        stackView.addArrangedSubview(footerLabel)
+    }
+
+    // MARK: - Actions
+
+    @objc private func closeTapped() {
+        dismiss(animated: true)
+    }
+
+    @objc private func refreshTapped(_ sender: UIButton) {
+        refresh()
+    }
+
+    @objc private func copyTapped(_ sender: UIButton) {
+        guard let report = latestReport else {
+            footerLabel.text = "Отчёт ещё не готов — нажмите «Обновить»."
+            footerLabel.textColor = .systemOrange
+            return
+        }
+        UIPasteboard.general.string = report
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        footerLabel.text = "Отчёт скопирован в буфер."
+        footerLabel.textColor = .systemGreen
+    }
+
+    // MARK: - Refresh
+
+    private func refresh() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        refreshButton.isEnabled = false
+        summaryLabel.text = "Проверка…"
+        summaryLabel.textColor = .secondaryLabel
+        footerLabel.text = "Чтение образов ядра…"
+        footerLabel.textColor = .secondaryLabel
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = KernelTrustCache.readOnlyDiagnostics()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isRefreshing = false
+                self.refreshButton.isEnabled = true
+                self.apply(report)
+            }
+        }
+    }
+
+    private func apply(_ report: KernelTrustCache.ReadOnlyReport) {
+        for view in resultsStack.arrangedSubviews {
+            resultsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        let stamp = Self.timestamp()
+        var lines: [String] = []
+        lines.append("RecPlayJailbreak — Read-only отчёт (\(stamp))")
+
+        if !report.kernelReady {
+            summaryLabel.text = "Сессия Terminus не активна"
+            summaryLabel.textColor = .systemOrange
+            detailLabel.text = report.error ?? "Данные недоступны без Kernel R/W"
+            lines.append("Сессия Terminus не активна")
+            resultsStack.addArrangedSubview(makeInfoCard(
+                title: "Нет данных",
+                text: "Запустите Terminus (Jailbreak), затем вернитесь на этот экран.",
+                color: .secondaryLabel))
+            latestReport = lines.joined(separator: "\n")
+            footerLabel.text = "Обновлено: \(stamp). Сессия Terminus не активна."
+            footerLabel.textColor = .secondaryLabel
+            return
+        }
+
+        if let error = report.error {
+            summaryLabel.text = "Карта образов недоступна"
+            summaryLabel.textColor = .systemOrange
+            detailLabel.text = error
+            lines.append("Ошибка: \(error)")
+            latestReport = lines.joined(separator: "\n")
+            footerLabel.text = "Обновлено: \(stamp). Карта образов недоступна."
+            footerLabel.textColor = .secondaryLabel
+            return
+        }
+
+        let segCount = report.readOnlySegments.count
+        let writableCandidates = report.candidates.filter { $0.readOnlyReason == nil }.count
+        summaryLabel.text = "Запись в read-only защищена"
+        summaryLabel.textColor = .systemGreen
+        detailLabel.text = "Образов ядра: \(report.imagesCount) · read-only сегментов: \(segCount) · writable trust cache: \(writableCandidates) из \(report.candidates.count)"
+        lines.append("Образов ядра: \(report.imagesCount)")
+        lines.append("Read-only сегментов: \(segCount)")
+        lines.append("Кандидатов trust cache: \(report.candidates.count), writable: \(writableCandidates)")
+
+        if report.readOnlySegments.isEmpty {
+            resultsStack.addArrangedSubview(makeInfoCard(title: "Read-only сегменты",
+                                                         text: "Не найдено ни одного read-only сегмента.",
+                                                         color: .secondaryLabel))
+        } else {
+            for segment in report.readOnlySegments {
+                let title = "\(segment.image):\(segment.name)"
+                let range = String(format: "0x%llx  +0x%llx", segment.start, segment.size)
+                resultsStack.addArrangedSubview(makeSegmentCard(title: title, range: range))
+                lines.append("[read-only] \(title) \(range)")
+            }
+        }
+
+        if report.candidates.isEmpty {
+            resultsStack.addArrangedSubview(makeInfoCard(title: "Кандидаты trust cache",
+                                                         text: "Кандидаты не найдены.",
+                                                         color: .secondaryLabel))
+        } else {
+            for candidate in report.candidates {
+                let title = String(format: "0x%llx", candidate.address)
+                if let reason = candidate.readOnlyReason {
+                    let detail = "read-only: \(reason) · \(candidate.source)"
+                    resultsStack.addArrangedSubview(makeInfoCard(title: title, text: detail, color: .systemOrange))
+                    lines.append("[read-only] trust cache \(title) — \(detail)")
+                } else {
+                    let detail = "writable · \(candidate.source)"
+                    resultsStack.addArrangedSubview(makeInfoCard(title: title, text: detail, color: .systemGreen))
+                    lines.append("[writable] trust cache \(title) — \(detail)")
+                }
+            }
+        }
+
+        latestReport = lines.joined(separator: "\n")
+        footerLabel.text = "Обновлено: \(stamp). Данные считаны с ядра (read-only guard)."
+        footerLabel.textColor = .secondaryLabel
+    }
+
+    private func makeSegmentCard(title: String, range: String) -> GlassCardView {
+        let card = GlassCardView()
+        let titleLabel = UILabel()
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.numberOfLines = 0
+        titleLabel.text = title
+
+        let rangeLabel = UILabel()
+        rangeLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        rangeLabel.textColor = .systemOrange
+        rangeLabel.numberOfLines = 0
+        rangeLabel.text = range
+
+        let stack = UIStackView(arrangedSubviews: [titleLabel, rangeLabel])
+        stack.axis = .vertical
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.contentView.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: card.contentView.bottomAnchor, constant: -12),
+        ])
+        return card
+    }
+
+    private func makeInfoCard(title: String, text: String, color: UIColor) -> GlassCardView {
+        let card = GlassCardView()
+        let titleLabel = UILabel()
+        titleLabel.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.numberOfLines = 0
+        titleLabel.text = title
+
+        let textLabel = UILabel()
+        textLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        textLabel.textColor = color
+        textLabel.numberOfLines = 0
+        textLabel.text = text
+
+        let stack = UIStackView(arrangedSubviews: [titleLabel, textLabel])
+        stack.axis = .vertical
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.contentView.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: card.contentView.bottomAnchor, constant: -12),
+        ])
+        return card
+    }
+
+    private static func timestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ru_RU")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: Date())
+    }
+}
 
 // MARK: - Packages View Controller
 // Экран «Пакеты» установщика Sileo: список установленных пакетов из базы dpkg

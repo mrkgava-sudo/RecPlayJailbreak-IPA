@@ -750,6 +750,61 @@ enum KernelTrustCache {
         return String(format: "0x%llx", value)
     }
 
+    // MARK: Снимок для экрана диагностики read-only
+
+    struct ReadOnlySegmentInfo {
+        let image: String
+        let name: String
+        let start: UInt64
+        let size: UInt64
+    }
+
+    struct ReadOnlyCandidateInfo {
+        let address: UInt64
+        let source: String
+        let readOnlyReason: String?
+    }
+
+    struct ReadOnlyReport {
+        let kernelReady: Bool
+        let imagesCount: Int
+        let readOnlySegments: [ReadOnlySegmentInfo]
+        let candidates: [ReadOnlyCandidateInfo]
+        let error: String?
+    }
+
+    /// Снимок для экрана «Read-only»: какие сегменты образов ядра отображены
+    /// только для чтения и какие кандидаты trust cache доступны для записи.
+    static func readOnlyDiagnostics() -> ReadOnlyReport {
+        guard RPJKrwIsReady() else {
+            return ReadOnlyReport(kernelReady: false, imagesCount: 0, readOnlySegments: [],
+                                  candidates: [], error: "сессия Terminus (Kernel R/W) не активна")
+        }
+        var details: [String] = []
+        let images = allKernelImages(details: &details)
+        guard !images.isEmpty else {
+            return ReadOnlyReport(kernelReady: true, imagesCount: 0, readOnlySegments: [],
+                                  candidates: [], error: "карта образов ядра недоступна")
+        }
+        var segments: [ReadOnlySegmentInfo] = []
+        for image in images {
+            for item in image.readOnlySegments() {
+                segments.append(ReadOnlySegmentInfo(image: image.identifier, name: item.name,
+                                                    start: item.start, size: item.size))
+            }
+        }
+        segments.sort { $0.start < $1.start }
+        let candidates = discoverTrustCaches(details: &details, limit: 8).map { candidate in
+            ReadOnlyCandidateInfo(address: candidate.header.address,
+                                  source: candidate.source,
+                                  readOnlyReason: readOnlySegmentDescription(
+                                      address: candidate.header.address,
+                                      length: headerSize, images: images))
+        }
+        return ReadOnlyReport(kernelReady: true, imagesCount: images.count,
+                              readOnlySegments: segments, candidates: candidates, error: nil)
+    }
+
     private static func resolveCandidate(address: UInt64, slide: UInt64) -> Header? {
         let runtime = address &+ slide
         if let header = validateHeader(at: runtime) { return header }
@@ -1022,6 +1077,16 @@ enum KernelTrustCache {
                 }
             }
             return nil
+        }
+
+        /// Read-only сегменты образа с их рантайм-диапазонами.
+        func readOnlySegments() -> [(name: String, start: UInt64, size: UInt64)] {
+            var result: [(name: String, start: UInt64, size: UInt64)] = []
+            for segment in segments where isReadOnly(segment) {
+                guard let range = runtimeRange(of: segment) else { continue }
+                result.append((segment.name, range.lowerBound, range.upperBound - range.lowerBound))
+            }
+            return result
         }
 
         func trustCacheSymbolCandidates(details: inout [String]) -> [(name: String, address: UInt64)] {
