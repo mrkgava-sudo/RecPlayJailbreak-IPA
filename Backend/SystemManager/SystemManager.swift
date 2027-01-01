@@ -1084,7 +1084,7 @@ enum KernelTrustCache {
             let entryAddr = address + UInt64(headerSize) + UInt64(index) * UInt64(entrySize)
             let samePage = (entryAddr & ~(kernelPageSize - 1)) == headerPage
             let sampleSafe = liesInsideImageRange(entryAddr, length: entrySize) ||
-                (samePage && isPlausibleZoneObjectAddress(entryAddr, entrySize))
+                (samePage && isPlausibleZoneObjectAddress(entryAddr, length: entrySize))
             guard sampleSafe else { continue }
             guard let entry = readBytes(entryAddr, entrySize) else { return nil }
             let cdhash = [UInt8](entry.prefix(cdhashLength))
