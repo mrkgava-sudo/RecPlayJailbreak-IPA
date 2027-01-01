@@ -2651,9 +2651,20 @@ final class ReadOnlyDiagnosticsViewController: UIViewController {
         let writableCandidates = report.candidates.filter { $0.readOnlyReason == nil }.count
         summaryLabel.text = "Запись в read-only защищена"
         summaryLabel.textColor = .systemGreen
-        detailLabel.text = "Образов ядра: \(report.imagesCount) · read-only сегментов: \(segCount) · writable trust cache: \(writableCandidates) из \(report.candidates.count)"
+        let zoneSuffix: String
+        if let zone = report.zoneReadOnly {
+            zoneSuffix = String(format: " · RO-зона zone map: 0x%llx–0x%llx", zone.lowerBound, zone.upperBound)
+        } else {
+            zoneSuffix = ""
+        }
+        detailLabel.text = "Образов ядра: \(report.imagesCount) · read-only сегментов: \(segCount) · writable trust cache: \(writableCandidates) из \(report.candidates.count)\(zoneSuffix)"
         lines.append("Образов ядра: \(report.imagesCount)")
         lines.append("Read-only сегментов: \(segCount)")
+        if let zone = report.zoneReadOnly {
+            lines.append(String(format: "RO-зона zone map: 0x%llx–0x%llx (proc_ro, ucred)", zone.lowerBound, zone.upperBound))
+            let range = String(format: "0x%llx  +0x%llx", zone.lowerBound, zone.upperBound - zone.lowerBound)
+            resultsStack.addArrangedSubview(makeSegmentCard(title: "zone map: RO-подкарта (proc_ro, ucred)", range: range))
+        }
         lines.append("Кандидатов trust cache: \(report.candidates.count), writable: \(writableCandidates)")
 
         if report.readOnlySegments.isEmpty {
