@@ -1696,7 +1696,7 @@ final class SileoInstaller {
             for attempt in 0..<2 {
                 do {
                     let copied = try copyStaging(stagingDir, to: systemRoot,
-                                                 setRootOwnership: rootWriteOpen && attempt == 0,
+                                                 setRootOwnership: rootWriteOpen,
                                                  log: log)
                     let appInfo = systemRoot.appendingPathComponent("Applications/Sileo.app/Info.plist")
                     if fm.fileExists(atPath: appInfo.path) {
