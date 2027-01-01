@@ -771,6 +771,20 @@ final class SileoInstaller {
             && fm.fileExists(atPath: "\(Self.installRoot)/usr/bin/apt-get")
     }
 
+    /// Корень, в котором уже лежит установленный Sileo.app (Info.plist и бинарник),
+    /// или nil, если Sileo не установлен. Нужен для продолжения установки после сбоя.
+    func installedSileoRoot() -> String? {
+        let fm = FileManager.default
+        for root in [Self.installRoot, Self.fallbackInstallRoot.path] {
+            let bundle = "\(root)/Applications/Sileo.app"
+            if fm.fileExists(atPath: "\(bundle)/Info.plist"),
+               fm.fileExists(atPath: "\(bundle)/Sileo") {
+                return root
+            }
+        }
+        return nil
+    }
+
     /// Свободное место на томе для пути (по ближайшему существующему каталогу).
     static func availableBytes(forPath path: String) -> Int64? {
         let fm = FileManager.default

@@ -738,6 +738,7 @@ final class SileoInstallerViewController: UIViewController {
         setupLayout()
         showIdlePlaceholder()
         refreshKernelStep()
+        updateInstallButtonTitle()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -745,6 +746,7 @@ final class SileoInstallerViewController: UIViewController {
         if !isInstalling {
             refreshKernelStep()
             refreshTrustAndProcessStatus()
+            updateInstallButtonTitle()
         }
     }
 
@@ -1269,7 +1271,106 @@ final class SileoInstallerViewController: UIViewController {
             DiagnosticsManager.shared.log("[Installer] Сессия Terminus не активна: Sileo будет распакован в контейнер приложения без записи в /var/jb.")
         }
         DiagnosticsManager.shared.log("[Installer] beginInstall: kernel_ready=\(jailbreakManager.backend.isKernelReady), bootstrap_installed=\(installer.isBootstrapInstalled()), root=\(SileoInstaller.installRoot)")
+        if let sileoRoot = installer.installedSileoRoot(),
+           installer.isBootstrapInstalled() || sileoRoot != SileoInstaller.installRoot {
+            DiagnosticsManager.shared.log("[Installer] Обнаружен установленный Sileo в \(sileoRoot) — выполненные шаги пропускаются.")
+            resumeFromInstalled(sileoRoot: sileoRoot)
+            return
+        }
         startBootstrap()
+    }
+
+    /// Кнопка называется «Продолжить», если на устройстве уже есть следы установки.
+    private func updateInstallButtonTitle() {
+        guard !isInstalling else { return }
+        let partial = installer.installedSileoRoot() != nil || installer.isBootstrapInstalled()
+        if var config = installButton.configuration {
+            let title = partial ? "Продолжить" : "Jailbreak"
+            if config.title != title {
+                config.title = title
+                installButton.configuration = config
+            }
+        }
+    }
+
+    /// Продолжение после сбоя: Sileo.app уже установлен — пропускаем загрузку и
+    /// распаковку, отмечаем выполненные шаги и переходим к недостающему (trust cache).
+    private func resumeFromInstalled(sileoRoot: String) {
+        let systemRoot = (sileoRoot == SileoInstaller.installRoot)
+        setStep(.bootstrap, state: .done, detail: "уже установлено: \(SileoInstaller.installRoot)/usr/bin/dpkg")
+        setStep(.download, state: .done, detail: "уже установлено: Sileo.app в \(sileoRoot)")
+        setStep(.unpack, state: .done, detail: "уже установлено")
+        setStep(.install, state: .done, detail: "Sileo.app в \(sileoRoot)")
+        DiagnosticsManager.shared.log("[Installer] Продолжение после сбоя: Sileo уже установлен в \(sileoRoot) — загрузка и распаковка пропущены.")
+        if systemRoot {
+            let bundlePath = "\(SileoInstaller.installRoot)/Applications/Sileo.app"
+            if let registerError = RespringHelper.registerApp(atBundlePath: bundlePath) {
+                DiagnosticsManager.shared.log("[Installer] uicache: \(registerError)")
+            } else {
+                DiagnosticsManager.shared.log("[Installer] uicache: Sileo.app зарегистрирован в LaunchServices.")
+            }
+            checkTrustCacheOrAdd(systemRoot: sileoRoot)
+        } else {
+            setStep(.trustCache, state: .idle, detail: "не применяется: Sileo в Documents/jbroot")
+            setStep(.respring, state: .done, detail: "не требуется: Sileo в контейнере приложения")
+            setStep(.launch, state: .idle, detail: "запуск Sileo возможен только из /var/jb")
+            finish(success: true, note: "Sileo уже установлен в Documents/jbroot — повторная загрузка не потребовалась.")
+        }
+    }
+
+    /// Проверяет trust cache перед повторной установкой: если cdhash Sileo и dpkg
+    /// уже доверены, шаг считается выполненным и установка завершается без записи.
+    private func checkTrustCacheOrAdd(systemRoot: String) {
+        let sileoBinary = "\(systemRoot)/Applications/Sileo.app/Sileo"
+        let dpkgBinary = "\(systemRoot)/usr/bin/dpkg"
+        setStep(.trustCache, state: .running, detail: "проверка cdhash Sileo и dpkg в trust cache…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = KernelTrustCache.checkTrust(binaries: [
+                (name: "Sileo", path: sileoBinary),
+                (name: "dpkg", path: dpkgBinary),
+            ])
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if report.success {
+                    self.setStep(.trustCache, state: .done, detail: "уже доверены: Sileo, dpkg")
+                    DiagnosticsManager.shared.log("[Installer] Продолжение: cdhash Sileo и dpkg уже в trust cache, запись не требуется.")
+                    self.finishAllDone()
+                } else {
+                    self.startTrustCache()
+                }
+            }
+        }
+    }
+
+    /// Всё уже установлено: показываем итог и предлагаем открыть Sileo.
+    private func finishAllDone() {
+        isInstalling = false
+        installButton.isEnabled = true
+        updateInstallButtonTitle()
+        setStep(.respring, state: .idle, detail: "не требуется: всё уже установлено")
+        setStep(.launch, state: .idle, detail: "Sileo готов к запуску")
+        resultLabel.textColor = .systemGreen
+        resultLabel.text = "Всё уже установлено: bootstrap, Sileo и trust cache на месте."
+        DiagnosticsManager.shared.log("[Installer] Всё уже установлено — предлагаю открыть Sileo.")
+        let alert = UIAlertController(title: "Уже установлено",
+                                      message: "Procursus bootstrap, Sileo и trust cache уже готовы. Открыть Sileo?",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Открыть Sileo", style: .default) { [weak self] _ in
+            self?.openInstalledSileo()
+        })
+        alert.addAction(UIAlertAction(title: "Позже", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func openInstalledSileo() {
+        if let error = RespringHelper.openApp(bundleIdentifier: SileoInstaller.packageIdentifier) {
+            resultLabel.textColor = .systemOrange
+            resultLabel.text = "Sileo не открылся: \(error)"
+            DiagnosticsManager.shared.log("[Installer] Sileo не открылся: \(error)")
+            return
+        }
+        DiagnosticsManager.shared.log("[Installer] Sileo: запрос запуска отправлен (LSApplicationWorkspace).")
+        pollSileoProcess(attemptsLeft: 12)
     }
 
     private func startBootstrap() {
@@ -1550,6 +1651,8 @@ final class SileoInstallerViewController: UIViewController {
     private func finish(success: Bool, note: String? = nil) {
         isInstalling = false
         installButton.isEnabled = true
+        updateInstallButtonTitle()
+        DiagnosticsUploader.upload(reason: success ? "install-finished" : "install-incomplete")
         if let note = note {
             resultLabel.textColor = .systemOrange
             resultLabel.text = note

@@ -32,6 +32,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         application.isIdleTimerDisabled = true
         DiagnosticsManager.shared.log("RecPlay Jailbreak запущен. Ожидание Start (krw_init не вызывался).")
         _ = sharedJailbreakManager()
+        // Сбор логов с тестовых устройств: если прошлый запуск оставил журнал
+        // (в том числе после перезагрузки), отправляем его до начала работы.
+        if DiagnosticsManager.shared.previousSessionLog() != nil {
+            DiagnosticsUploader.upload(reason: "launch-after-previous-session")
+        }
         return true
     }
 

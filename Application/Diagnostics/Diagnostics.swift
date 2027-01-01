@@ -196,6 +196,128 @@ final class DiagnosticsManager {
     }
 }
 
+// MARK: - Отправка журнала с тестовых устройств
+
+/// Загружает журнал на публичный файловый хостинг (envs.sh — тот же, что
+/// использует CI проекта) и отправляет короткую строку со ссылкой в канал
+/// ntfy.sh, чтобы журналы со всех тестируемых устройств можно было собрать
+/// без доступа к самому устройству.
+enum DiagnosticsUploader {
+    static let notifyTopicURL = URL(string: "https://ntfy.sh/recplay-jailbreak-logs-8f3a91c2")!
+    static let fileHostURL = URL(string: "https://envs.sh")!
+
+    struct Result {
+        let success: Bool
+        let link: String?
+        let message: String
+    }
+
+    private static let queue = DispatchQueue(label: "com.recplay.diagnostics.upload", qos: .utility)
+
+    /// Собирает текст отчёта: устройство, версия приложения, журнал прошлого и
+    /// текущего запусков.
+    static func buildReport(reason: String) -> Data {
+        let profile = DeviceProfile.current()
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info["CFBundleVersion"] as? String ?? "?"
+        var text = "RecPlayJailbreak log report\n"
+        text += "reason=\(reason)\n"
+        text += "machine=\(profile.machine)\n"
+        text += "ios=\(profile.iOSVersion) (\(profile.buildNumber))\n"
+        text += "compatibility=\(profile.compatibility.rawValue)\n"
+        text += "app=\(version) (\(build))\n"
+        text += "date=\(ISO8601DateFormatter().string(from: Date()))\n"
+        if let previous = DiagnosticsManager.shared.previousSessionLog() {
+            text += "--- previous session ---\n" + previous
+            if !previous.hasSuffix("\n") { text += "\n" }
+        }
+        let current = DiagnosticsManager.shared.getLogs()
+        if !current.isEmpty {
+            text += "--- current session ---\n" + current.joined(separator: "\n") + "\n"
+        }
+        return Data(text.utf8)
+    }
+
+    /// Отправляет журнал: файл — на envs.sh, уведомление со ссылкой — в ntfy.sh.
+    static func upload(reason: String, completion: ((Result) -> Void)? = nil) {
+        queue.async {
+            let payload = buildReport(reason: reason)
+            let profile = DeviceProfile.current()
+            let link = postFile(payload)
+            let header = "\(profile.machine) iOS \(profile.iOSVersion) (\(profile.buildNumber)) — \(reason)"
+            let line: String
+            if let link = link {
+                line = "\(header) → \(link)"
+            } else {
+                let excerpt = String(decoding: payload.prefix(1500), as: UTF8.self)
+                line = "\(header); envs.sh недоступен; журнал:\n\(excerpt)"
+            }
+            let notified = postText(line, to: notifyTopicURL)
+            let result: Result
+            if let link = link {
+                result = Result(success: true, link: link,
+                                message: "Журнал отправлен: \(link) (ntfy \(notified ? "ok" : "fail"))")
+            } else {
+                result = Result(success: false, link: nil,
+                                message: "Журнал не отправлен: envs.sh недоступен (ntfy \(notified ? "ok" : "fail"))")
+            }
+            DiagnosticsManager.shared.log("[Analytics] \(result.message)")
+            if let completion = completion {
+                DispatchQueue.main.async { completion(result) }
+            }
+        }
+    }
+
+    private static func postFile(_ data: Data) -> String? {
+        let boundary = "----RecPlayBoundary\(UUID().uuidString)"
+        var body = Data()
+        func add(_ text: String) { body.append(Data(text.utf8)) }
+        add("--\(boundary)\r\n")
+        add("Content-Disposition: form-data; name=\"file\"; filename=\"recplay-log.txt\"\r\n")
+        add("Content-Type: text/plain\r\n\r\n")
+        body.append(data)
+        add("\r\n--\(boundary)--\r\n")
+
+        var request = URLRequest(url: fileHostURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        request.timeoutInterval = 30
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var link: String?
+        URLSession.shared.dataTask(with: request) { responseData, response, error in
+            defer { semaphore.signal() }
+            guard error == nil,
+                  let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let responseData = responseData,
+                  let text = String(data: responseData, encoding: .utf8)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  text.hasPrefix("https://"), text.count <= 512 else { return }
+            link = text
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 35)
+        return link
+    }
+
+    private static func postText(_ text: String, to url: URL) -> Bool {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = Data(text.utf8)
+        request.timeoutInterval = 20
+        let semaphore = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: request) { _, response, error in
+            if error == nil, let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) { ok = true }
+            semaphore.signal()
+        }.resume()
+        _ = semaphore.wait(timeout: .now() + 25)
+        return ok
+    }
+}
+
 // MARK: - Error Types
 
 enum JailbreakError: Error, LocalizedError {
