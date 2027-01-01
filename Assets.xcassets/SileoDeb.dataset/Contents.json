@@ -1,0 +1,12 @@
+{
+  "data" : [
+    {
+      "filename" : "org.coolstar.sileo_2.5.1_iphoneos-arm64.deb",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

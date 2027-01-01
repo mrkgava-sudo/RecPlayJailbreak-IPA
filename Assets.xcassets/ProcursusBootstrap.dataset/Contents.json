@@ -1,0 +1,12 @@
+{
+  "data" : [
+    {
+      "filename" : "procursus-1900.tar.zst",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

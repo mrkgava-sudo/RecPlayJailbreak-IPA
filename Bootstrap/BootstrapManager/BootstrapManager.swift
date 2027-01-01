@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Compression
 import Darwin
 import CryptoKit
@@ -180,11 +181,11 @@ enum SileoInstallStage: Int, CaseIterable {
         case .bootstrap:
             return "Procursus bootstrap (dpkg, apt, coreutils)"
         case .download:
-            return "Загрузка Sileo 2.5.1 (.deb)"
+            return "Подготовка Sileo 2.5.1 (встроенный .deb)"
         case .unpack:
             return "Распаковка пакета (ar → tar/xz/gzip)"
         case .install:
-            return "Установка Sileo (/var/jb или контейнер)"
+            return "Установка Sileo в /var/jb"
         case .trustCache:
             return "Trust cache (Sileo, dpkg)"
         case .respring:
@@ -249,6 +250,10 @@ final class SileoDownloadDelegate: NSObject, URLSessionDataDelegate {
 final class SileoInstaller {
     static let packageVersion = "2.5.1"
     static let packageIdentifier = "org.coolstar.sileo"
+    /// CFBundleIdentifier установленного Sileo.app (не совпадает с именем .deb-пакета).
+    static let appBundleIdentifier = "org.coolstar.SileoStore"
+    static let embeddedPackageAsset = "SileoDeb"
+    static let embeddedBootstrapAsset = "ProcursusBootstrap"
     static let sileoPackageURL = URL(string: "https://github.com/Sileo/Sileo/releases/download/2.5.1/org.coolstar.sileo_2.5.1_iphoneos-arm64.deb")!
     static let installRoot = "/var/jb"
     static let expectedArchitecture = "iphoneos-arm64"
@@ -276,8 +281,49 @@ final class SileoInstaller {
 
     // MARK: Скачивание .deb
 
+    /// Подготавливает официальный .deb Sileo: сначала из встроенного в приложение
+    /// Data Set (офлайн, без сети), затем из кэша, и только если их нет — скачивает.
     func downloadPackage(progress: @escaping (Double) -> Void,
                          completion: @escaping (URL?, String?) -> Void) {
+        let fileURL = workDirectory.appendingPathComponent("sileo-\(Self.packageVersion).deb")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: fileURL.path),
+           let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber,
+           size.intValue > 1_000_000 {
+            DiagnosticsManager.shared.log("[Installer] Sileo: используется локальный .deb \(fileURL.path) (\(size.intValue) байт)")
+            progress(1.0)
+            completion(fileURL, nil)
+            return
+        }
+        if let asset = NSDataAsset(name: Self.embeddedPackageAsset) {
+            let data = asset.data
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard data.count >= 8, Data(data.prefix(8)) == Data("!<arch>\n".utf8) else {
+                    DispatchQueue.main.async { completion(nil, "Встроенный Sileo .deb повреждён (нет сигнатуры ar)") }
+                    return
+                }
+                let digest = Self.sha256Hex(data)
+                guard digest == Self.packageSHA256 else {
+                    DispatchQueue.main.async {
+                        completion(nil, "SHA-256 встроенного .deb Sileo не совпал: \(digest)")
+                    }
+                    return
+                }
+                do {
+                    try data.write(to: fileURL, options: .atomic)
+                    DiagnosticsManager.shared.log("[Installer] Sileo: встроенный .deb подготовлен без сети (\(data.count) байт)")
+                    DispatchQueue.main.async {
+                        progress(1.0)
+                        completion(fileURL, nil)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        completion(nil, "Не удалось сохранить встроенный .deb: \(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
         let delegate = SileoDownloadDelegate()
         delegate.onProgress = { value in
             DispatchQueue.main.async { progress(value) }
@@ -1122,6 +1168,46 @@ final class SileoInstaller {
     /// может занимать несколько минут.
     func downloadBootstrap(progress: @escaping (Double) -> Void,
                            completion: @escaping (URL?, String?) -> Void) {
+        let fileURL = workDirectory.appendingPathComponent("procursus-\(Self.bootstrapVersion).tar.zst")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: fileURL.path),
+           let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber,
+           size.intValue > 10_000_000 {
+            DiagnosticsManager.shared.log("[Installer] bootstrap: используется локальный архив \(fileURL.path) (\(size.intValue) байт)")
+            progress(1.0)
+            completion(fileURL, nil)
+            return
+        }
+        if let asset = NSDataAsset(name: Self.embeddedBootstrapAsset) {
+            let data = asset.data
+            DispatchQueue.global(qos: .userInitiated).async {
+                let magic: [UInt8] = [0x28, 0xB5, 0x2F, 0xFD]
+                guard data.count > 8, Array(data.prefix(4)) == magic else {
+                    DispatchQueue.main.async { completion(nil, "Встроенный Procursus bootstrap повреждён (нет сигнатуры zstd)") }
+                    return
+                }
+                let digest = Self.sha256Hex(data)
+                guard digest == Self.bootstrapSHA256 else {
+                    DispatchQueue.main.async {
+                        completion(nil, "SHA-256 встроенного bootstrap не совпал: \(digest)")
+                    }
+                    return
+                }
+                do {
+                    try data.write(to: fileURL, options: .atomic)
+                    DiagnosticsManager.shared.log("[Installer] bootstrap: встроенный архив подготовлен без сети (\(data.count) байт)")
+                    DispatchQueue.main.async {
+                        progress(1.0)
+                        completion(fileURL, nil)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        completion(nil, "Не удалось сохранить встроенный bootstrap: \(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
         downloadBootstrapAttempt(1, maxAttempts: 3, progress: progress, completion: completion)
     }
 
@@ -1211,6 +1297,7 @@ final class SileoInstaller {
         }
         let fm = FileManager.default
         let systemRoot = URL(fileURLWithPath: Self.installRoot, isDirectory: true)
+        let kernelReady = RPJKrwIsReady()
 
         // 1. Целостность скачанного архива: сигнатура zstd и SHA-256.
         let archive: Data
@@ -1418,6 +1505,11 @@ final class SileoInstaller {
             }
         }
 
+        if kernelReady {
+            let reason = fallbackReason ?? "каталог \(Self.installRoot) недоступен для записи"
+            log("bootstrap: установка остановлена: \(reason)")
+            return fail("Не удалось записать Procursus bootstrap в \(Self.installRoot): \(reason)")
+        }
         log("bootstrap: используется резервный каталог \(fallback.path)")
         do {
             try fm.createDirectory(at: fallback, withIntermediateDirectories: true)
@@ -1515,6 +1607,7 @@ final class SileoInstaller {
     private func performInstall(stagingDir: URL, log: (String) -> Void) -> InstallOutcome {
         let fm = FileManager.default
         let systemRoot = URL(fileURLWithPath: Self.installRoot, isDirectory: true)
+        let kernelReady = RPJKrwIsReady()
 
         // Штатный путь iOS 27: временное повышение прав через ucred launchd
         // (uid 0, одна проверяемая запись p_ucred в proc_ro), а если ucred
@@ -1611,7 +1704,17 @@ final class SileoInstaller {
         }
 
         // 2. Резервный каталог в контейнере приложения (Documents/jbroot).
-        log("Используется резервный каталог в контейнере приложения: \(fallback.path)")
+        // Это честный резерв только без активной сессии Terminus (диагностика
+        // и тесты). При активном ядре установка в контейнер не является
+        // рабочим джейлбрейком: Sileo оттуда не запустится, поэтому сообщаем ошибку.
+        if kernelReady {
+            let reason = fallbackReason ?? "каталог \(Self.installRoot) недоступен для записи"
+            log("Установка Sileo остановлена: \(reason)")
+            return InstallOutcome(success: false, installRoot: Self.installRoot,
+                                  usedFallback: false,
+                                  message: "Не удалось записать Sileo в \(Self.installRoot): \(reason)")
+        }
+        log("Сессия Terminus не активна: резервный каталог \(fallback.path)")
         do {
             // Содержимое не удаляем: там может уже лежать Procursus bootstrap.
             try fm.createDirectory(at: fallback, withIntermediateDirectories: true)
