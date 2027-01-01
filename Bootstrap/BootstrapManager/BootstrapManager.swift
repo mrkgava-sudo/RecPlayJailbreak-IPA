@@ -1866,6 +1866,70 @@ final class SileoInstaller {
         log("dpkg status: зарегистрированы зависимости — \(added.joined(separator: ", "))")
     }
 
+    /// Проверяет уже установленный Sileo перед продолжением: регистрирует
+    /// зависимости в dpkg и выставляет giveMeRoot root:wheel (4755).
+    func ensureInstalledSileoMetadata(log: @escaping (String) -> Void,
+                                      completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = self.performEnsureInstalledSileoMetadata(log: log)
+            DispatchQueue.main.async { completion(result.0, result.1) }
+        }
+    }
+
+    private func performEnsureInstalledSileoMetadata(log: (String) -> Void) -> (Bool, String) {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: Self.installRoot, isDirectory: true)
+        let appInfo = root.appendingPathComponent("Applications/Sileo.app/Info.plist")
+        guard fm.fileExists(atPath: appInfo.path) else {
+            return (false, "Sileo.app не найден в \(Self.installRoot)")
+        }
+        var rootWriteOpen = false
+        var rootWriteError: NSString?
+        if RPJKrwIsReady() {
+            if RPKBeginRootFileWrite(&rootWriteError) {
+                rootWriteOpen = true
+            } else {
+                let reason = rootWriteError.map { $0 as String } ?? "неизвестная ошибка"
+                log("не удалось открыть доступ к \(Self.installRoot): \(reason)")
+                return (false, "Доступ к \(Self.installRoot) недоступен: \(reason)")
+            }
+        }
+        defer {
+            if rootWriteOpen { RPKEndRootFileWrite() }
+        }
+
+        let giveMeRoot = root.appendingPathComponent("Applications/Sileo.app/giveMeRoot")
+        guard fm.fileExists(atPath: giveMeRoot.path) else {
+            return (false, "В Sileo.app нет giveMeRoot — переустановите Sileo")
+        }
+        let attrs = try? fm.attributesOfItem(atPath: giveMeRoot.path)
+        let owner = (attrs?[.ownerAccountID] as? NSNumber)?.intValue ?? -1
+        let group = (attrs?[.groupOwnerAccountID] as? NSNumber)?.intValue ?? -1
+        let permissions = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        if owner != 0 || group != 0 || (permissions & 0o4000) == 0 {
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o4755)],
+                                  ofItemAtPath: giveMeRoot.path)
+            var ownerError: NSString?
+            if RPKSetFileOwner(giveMeRoot.path, 0, 0, &ownerError) {
+                log("giveMeRoot: владелец root:wheel, режим 4755")
+            } else {
+                let reason = ownerError.map { $0 as String } ?? "неизвестная ошибка"
+                log("giveMeRoot: не удалось выставить root:wheel: \(reason)")
+                return (false, "Не удалось выставить giveMeRoot root:wheel: \(reason)")
+            }
+        } else {
+            log("giveMeRoot: уже root:wheel с setuid")
+        }
+        do {
+            try registerDpkgEntries(root: root, sileoControl: packageControlFromCachedDeb(), log: log)
+        } catch {
+            let reason = Self.cleanError(error)
+            log("dpkg status: \(reason)")
+            return (false, "Не удалось зарегистрировать зависимости Sileo: \(reason)")
+        }
+        return (true, "зависимости Sileo и giveMeRoot в порядке")
+    }
+
     // MARK: Удаление джейлбрейка
 
     struct RemovalOutcome {

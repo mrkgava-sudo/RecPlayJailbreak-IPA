@@ -1380,7 +1380,24 @@ final class SileoInstallerViewController: UIViewController {
             } else {
                 DiagnosticsManager.shared.log("[Installer] uicache: Sileo.app зарегистрирован в LaunchServices.")
             }
-            checkTrustCacheOrAdd(systemRoot: sileoRoot)
+            installer.ensureInstalledSileoMetadata(log: { [weak self] line in
+                DiagnosticsManager.shared.log("[Installer] \(line)")
+                if line.contains("giveMeRoot") || line.contains("зависимости") {
+                    DispatchQueue.main.async {
+                        self?.setStep(.install, state: .running, detail: line)
+                    }
+                }
+            }, completion: { [weak self] ok, message in
+                guard let self = self else { return }
+                if ok {
+                    self.setStep(.install, state: .done, detail: message)
+                    self.checkTrustCacheOrAdd(systemRoot: sileoRoot)
+                } else {
+                    self.setStep(.install, state: .failed, detail: message)
+                    DiagnosticsManager.shared.log("[Installer] Зависимости Sileo: \(message)")
+                    self.finish(success: false)
+                }
+            })
         } else {
             setStep(.trustCache, state: .idle, detail: "не применяется: Sileo в Documents/jbroot")
             setStep(.respring, state: .done, detail: "не требуется: Sileo в контейнере приложения")
