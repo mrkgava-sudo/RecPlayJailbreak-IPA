@@ -848,16 +848,16 @@ enum KernelTrustCache {
             let chunkSize: UInt64 = 512 * 1024
             for segment in kernel.segments where wanted.contains(segment.name) {
                 let scanBytes = min(segment.vmsize, 4 * 1024 * 1024)
-                guard scanBytes >= 32, let range = kernel.runtimeRange(of: segment) else { continue }
+                guard scanBytes >= 48, let range = kernel.runtimeRange(of: segment) else { continue }
                 var scanned: UInt64 = 0
-                while scanned + 32 <= scanBytes {
+                while scanned + 48 <= scanBytes {
                     let size = Int(min(chunkSize, scanBytes - scanned))
-                    guard size >= 32, let chunk = readBytes(range.lowerBound + scanned, size) else { break }
+                    guard size >= 48, let chunk = readBytes(range.lowerBound + scanned, size) else { break }
                     if let result = findZoneRanges(in: chunk) {
                         found = result
                         break
                     }
-                    scanned += UInt64(max(24, size - 24))
+                    scanned += UInt64(max(8, size - 48))
                 }
                 if found != nil { break }
             }
