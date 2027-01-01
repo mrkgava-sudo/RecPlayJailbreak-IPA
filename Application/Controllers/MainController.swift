@@ -229,6 +229,12 @@ final class MainController: UIViewController {
         tint: .systemIndigo,
         action: #selector(bootstrapTapped(_:))
     )
+    private lazy var removeJailbreakButton: UIButton = makeGlassButton(
+        title: "Удалить джейлбрейк",
+        symbol: "trash",
+        tint: .systemRed,
+        action: #selector(removeJailbreakTapped(_:))
+    )
     private lazy var shareLogsButton: UIButton = makeGlassButton(
         title: "Поделиться",
         symbol: "square.and.arrow.up",
@@ -282,6 +288,7 @@ final class MainController: UIViewController {
 
     private var statusTimer: Timer?
     private var lastUnsupportedState: Bool?
+    private var isRemovingJailbreak = false
 
     init(jailbreakManager: JailbreakManager) {
         self.jailbreakManager = jailbreakManager
@@ -501,6 +508,7 @@ final class MainController: UIViewController {
         stackView.addArrangedSubview(statusButton)
         stackView.addArrangedSubview(readOnlyButton)
         stackView.addArrangedSubview(diagnosticsRow)
+        stackView.addArrangedSubview(removeJailbreakButton)
         stackView.addArrangedSubview(logsRow)
         stackView.addArrangedSubview(warningCard)
         stackView.addArrangedSubview(logCard)
@@ -553,6 +561,7 @@ final class MainController: UIViewController {
         jailbreakButton.isEnabled = !busy
         verifyButton.isEnabled = !busy
         bootstrapButton.isEnabled = !busy
+        removeJailbreakButton.isEnabled = !busy && !isRemovingJailbreak
     }
 
     private func appendLogLine(_ line: String) {
@@ -627,6 +636,57 @@ final class MainController: UIViewController {
                 self.showAlert(title: "Bootstrap", message: reason)
             }
         }
+    }
+
+    @objc private func removeJailbreakTapped(_ sender: UIButton) {
+        guard !jailbreakManager.isBusy, !isRemovingJailbreak else { return }
+        let alert = UIAlertController(
+            title: "Удалить джейлбрейк?",
+            message: "Будут удалены Procursus bootstrap и Sileo из \(SileoInstaller.installRoot) " +
+                "или Documents/jbroot (если установлено туда). Остальные данные не затрагиваются.\n\n" +
+                "Записи trust cache (Sileo, dpkg) остаются в силе до перезагрузки устройства.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak self] _ in
+            self?.startRemoveJailbreak()
+        })
+        present(alert, animated: true)
+    }
+
+    private func startRemoveJailbreak() {
+        guard !isRemovingJailbreak, !jailbreakManager.isBusy else { return }
+        isRemovingJailbreak = true
+        updateButtons(busy: true)
+        DiagnosticsManager.shared.log("[Installer] Удаление джейлбрейка: Procursus bootstrap и Sileo…")
+        let installer = SileoInstaller()
+        installer.removeJailbreak(log: { line in
+            DiagnosticsManager.shared.log("[Installer] \(line)")
+        }, completion: { [weak self] outcome in
+            guard let self = self else { return }
+            self.isRemovingJailbreak = false
+            self.updateButtons(busy: self.jailbreakManager.isBusy)
+            let trustNote = "Записи trust cache (Sileo, dpkg) остаются в силе до перезагрузки устройства."
+            let statusText = outcome.success ? "готово" : "с ошибками"
+            DiagnosticsManager.shared.log("[Installer] Удаление: \(statusText) — \(outcome.message)")
+            DiagnosticsManager.shared.log("[Installer] \(trustNote)")
+            for error in outcome.errors {
+                DiagnosticsManager.shared.log("[Installer] Ошибка удаления: \(error)")
+            }
+            let title: String
+            if !outcome.errors.isEmpty {
+                title = "Удаление завершено с ошибками"
+            } else if outcome.filesDeleted == 0 && outcome.directoriesDeleted == 0 {
+                title = "Удалять нечего"
+            } else {
+                title = "Джейлбрейк удалён"
+            }
+            let alert = UIAlertController(title: title,
+                                          message: outcome.message + "\n\n" + trustNote,
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.present(alert, animated: true)
+        })
     }
 
     @objc private func shareLogsTapped(_ sender: UIButton) {

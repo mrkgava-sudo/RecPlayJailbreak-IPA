@@ -1634,6 +1634,203 @@ final class SileoInstaller {
                                   message: "\(prefix)резервный каталог: \(Self.cleanError(error))")
         }
     }
+
+    // MARK: Удаление джейлбрейка
+
+    struct RemovalOutcome {
+        let success: Bool
+        let filesDeleted: Int
+        let directoriesDeleted: Int
+        let removedRoots: [String]
+        let errors: [String]
+        let message: String
+    }
+
+    /// Удаляет Procursus bootstrap и Sileo из /var/jb и Documents/jbroot,
+    /// не затрагивая остальные данные. Реальное число удалённых файлов и
+    /// каталогов возвращается в результате, ошибки — текстом.
+    func removeJailbreak(log: @escaping (String) -> Void,
+                         completion: @escaping (RemovalOutcome) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = self.performRemoveJailbreak(log: log)
+            DispatchQueue.main.async { completion(outcome) }
+        }
+    }
+
+    private func performRemoveJailbreak(log: (String) -> Void) -> RemovalOutcome {
+        var filesDeleted = 0
+        var directoriesDeleted = 0
+        var removedRoots: [String] = []
+        var errors: [String] = []
+
+        func pathExists(_ path: String) -> Bool {
+            var st = stat()
+            return lstat(path, &st) == 0
+        }
+
+        func isDirectory(_ st: stat) -> Bool {
+            return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+        }
+
+        func hasJailbreakPayload(_ root: String) -> Bool {
+            let markers = [
+                "/Applications/Sileo.app",
+                "/usr/bin/dpkg",
+                "/usr/bin/apt-get",
+                "/usr/bin/apt",
+                "/var/lib/dpkg/status",
+                "/usr",
+                "/bin",
+                "/sbin",
+                "/etc",
+                "/lib",
+                "/Library",
+            ]
+            return markers.contains { pathExists(root + $0) }
+        }
+
+        // Доступ к /var/jb из sandbox открывается тем же механизмом, что и при
+        // установке: расширение sandbox через уже поднятую сессию Terminus.
+        var rootWriteOpen = false
+        var rootWriteError: NSString?
+        var rootWriteFailure: String?
+        let kernelReady = RPJKrwIsReady()
+        if kernelReady {
+            if RPKBeginRootFileWrite(&rootWriteError) {
+                rootWriteOpen = true
+                let info = RPKRootFileWriteInfo()
+                if !info.isEmpty {
+                    log("доступ к \(Self.installRoot) открыт: \(info)")
+                }
+            } else {
+                let reason: String
+                if let rootError = rootWriteError {
+                    reason = rootError as String
+                } else {
+                    reason = "неизвестная причина"
+                }
+                rootWriteFailure = reason
+                log("не удалось открыть доступ к \(Self.installRoot): \(reason)")
+            }
+        } else {
+            log("сессия Terminus не активна: \(Self.installRoot) может быть не виден из sandbox")
+        }
+        defer {
+            if rootWriteOpen {
+                RPKEndRootFileWrite()
+            }
+        }
+
+        // Рекурсивно удаляет содержимое каталога (файлы, ссылки и подкаталоги),
+        // считая удалённое; ошибки POSIX попадают в результат и журнал.
+        func removeContents(of directory: String) {
+            guard let dir = opendir(directory) else {
+                let code = errno
+                if code != ENOENT {
+                    let reason = String(cString: strerror(code))
+                    errors.append("\(directory): \(reason)")
+                    log("не удалось прочитать \(directory): \(reason)")
+                }
+                return
+            }
+            var names: [String] = []
+            while let entry = readdir(dir) {
+                var dirent = entry.pointee
+                let name = withUnsafeBytes(of: &dirent.d_name) { raw -> String in
+                    let bytes = raw.bindMemory(to: UInt8.self)
+                    let end = bytes.firstIndex(of: 0) ?? bytes.count
+                    return String(decoding: bytes[..<end], as: UTF8.self)
+                }
+                if name.isEmpty || name == "." || name == ".." { continue }
+                names.append(name)
+            }
+            closedir(dir)
+
+            for name in names {
+                let path = directory + "/" + name
+                var st = stat()
+                if lstat(path, &st) != 0 {
+                    let code = errno
+                    if code != ENOENT {
+                        let reason = String(cString: strerror(code))
+                        errors.append("\(path): \(reason)")
+                        log("не удалось прочитать \(path): \(reason)")
+                    }
+                    continue
+                }
+                if isDirectory(st) {
+                    removeContents(of: path)
+                    if rmdir(path) == 0 {
+                        directoriesDeleted += 1
+                    } else {
+                        let code = errno
+                        if code != ENOENT {
+                            let reason = String(cString: strerror(code))
+                            errors.append("\(path): \(reason)")
+                            log("не удалось удалить каталог \(path): \(reason)")
+                        }
+                    }
+                } else if unlink(path) == 0 {
+                    filesDeleted += 1
+                } else {
+                    let code = errno
+                    if code != ENOENT {
+                        let reason = String(cString: strerror(code))
+                        errors.append("\(path): \(reason)")
+                        log("не удалось удалить файл \(path): \(reason)")
+                    }
+                }
+            }
+        }
+
+        let roots = [Self.installRoot, Self.fallbackInstallRoot.path]
+        for root in roots {
+            var rootStat = stat()
+            guard lstat(root, &rootStat) == 0, isDirectory(rootStat) else { continue }
+            guard hasJailbreakPayload(root) else {
+                log("в \(root) нет Procursus bootstrap или Sileo — пропуск")
+                continue
+            }
+            let beforeFiles = filesDeleted
+            let beforeDirs = directoriesDeleted
+            removeContents(of: root)
+            let removedFiles = filesDeleted - beforeFiles
+            let removedDirs = directoriesDeleted - beforeDirs
+            if removedFiles > 0 || removedDirs > 0 {
+                removedRoots.append(root)
+            }
+            log("удаление из \(root): файлов \(removedFiles), каталогов \(removedDirs)")
+        }
+
+        if let failure = rootWriteFailure, !removedRoots.contains(Self.installRoot) {
+            errors.append("доступ к \(Self.installRoot): \(failure)")
+        }
+
+        var lines: [String] = []
+        if filesDeleted + directoriesDeleted > 0 {
+            let rootsText = removedRoots.isEmpty ? "" : " (" + removedRoots.joined(separator: ", ") + ")"
+            lines.append("Удалено: файлов \(filesDeleted), каталогов \(directoriesDeleted)\(rootsText).")
+        } else if errors.isEmpty {
+            lines.append("Удалять нечего: Procursus bootstrap и Sileo не найдены ни в \(Self.installRoot), ни в Documents/jbroot.")
+        }
+        if !kernelReady {
+            lines.append("Сессия Terminus не активна: \(Self.installRoot) мог быть не виден из sandbox — для полного удаления запустите Terminus и повторите.")
+        }
+        if !errors.isEmpty {
+            let shown = errors.prefix(5)
+            let rest = errors.count > shown.count ? "; ещё \(errors.count - shown.count) — подробности в журнале" : ""
+            lines.append("Ошибки удаления (" + String(errors.count) + "): " + shown.joined(separator: "; ") + rest)
+        }
+        let message = lines.joined(separator: "\n")
+        let flatMessage = message.replacingOccurrences(of: "\n", with: " | ")
+        log("итог удаления: \(flatMessage)")
+        return RemovalOutcome(success: errors.isEmpty,
+                              filesDeleted: filesDeleted,
+                              directoriesDeleted: directoriesDeleted,
+                              removedRoots: removedRoots,
+                              errors: errors,
+                              message: message)
+    }
 }
 
 
