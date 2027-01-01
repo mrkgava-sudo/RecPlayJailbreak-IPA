@@ -915,13 +915,13 @@ final class SileoInstaller {
             ownedCount += 1
             guard let attrs = try? fm.attributesOfItem(atPath: target.path),
                   let owner = attrs[.ownerAccountID] as? NSNumber,
-                  let group = attrs[.groupAccountID] as? NSNumber else {
+                  let group = attrs[.groupOwnerAccountID] as? NSNumber else {
                 wrongOwners.append("\(target.name): владелец не определён")
                 continue
             }
             if owner.intValue != 0 || group.intValue != 0 {
                 let ownerName = (attrs[.ownerAccountName] as? String) ?? "\(owner.intValue)"
-                let groupName = (attrs[.groupAccountName] as? String) ?? "\(group.intValue)"
+                let groupName = (attrs[.groupOwnerAccountName] as? String) ?? "\(group.intValue)"
                 wrongOwners.append("\(target.name): \(ownerName):\(groupName) (\(owner.intValue):\(group.intValue))")
             }
         }

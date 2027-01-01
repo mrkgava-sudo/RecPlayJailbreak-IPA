@@ -1301,7 +1301,7 @@ final class SileoInstallerViewController: UIViewController {
         if report.needsRestore {
             if report.canRestore {
                 messageLines.append("Не хватает файлов: их можно восстановить из уже скачанных архива bootstrap и .deb без повторной загрузки.")
-            } else if let note = report.missedArchivesNote {
+            } else if let note = report.missingArchivesNote {
                 messageLines.append("Восстановить без повторной загрузки нельзя: \(note).")
             }
         } else if passedCount == report.items.count {
@@ -1330,7 +1330,7 @@ final class SileoInstallerViewController: UIViewController {
         installButton.isEnabled = false
         resultLabel.textColor = .secondaryLabel
         resultLabel.text = "Восстановление установки из скачанных архивов…"
-        if let note = report.missedArchivesNote {
+        if let note = report.missingArchivesNote {
             DiagnosticsManager.shared.log("[Installer] Восстановление: недоступно без загрузки — \(note)")
         }
         DiagnosticsManager.shared.log("[Installer] Восстановление установки из скачанных архивов…")
