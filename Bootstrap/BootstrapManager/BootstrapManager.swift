@@ -874,7 +874,7 @@ final class SileoInstaller {
     }
 
     private func performBootstrapInstall(archiveURL: URL,
-                                         log: (String) -> Void,
+                                         log: @escaping (String) -> Void,
                                          progress: @escaping (Double) -> Void) -> InstallOutcome {
         func fail(_ message: String, root: String = SileoInstaller.installRoot,
                   fallback: Bool = false) -> InstallOutcome {
@@ -927,10 +927,17 @@ final class SileoInstaller {
         try? fm.removeItem(at: staging)
         do {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            var lastLoggedExtractionPercent = -2
             let files = try Self.extractTar(tarData, into: staging, log: log) { fraction in
-                progress(0.05 + 0.70 * fraction)
+                let overallProgress = 0.05 + 0.70 * fraction
+                let percent = Int((overallProgress * 100).rounded())
+                if lastLoggedExtractionPercent < 0 || percent >= lastLoggedExtractionPercent + 2 {
+                    lastLoggedExtractionPercent = percent
+                    log("bootstrap extraction checkpoint: \(percent)% (tar \(Int((fraction * 100).rounded()))%)")
+                }
+                progress(overallProgress)
             }
-            log("bootstrap tar: файлов \(files)")
+            log("bootstrap tar extraction complete: files \(files)")
         } catch {
             return fail("Распаковка bootstrap: \(Self.cleanError(error))")
         }
@@ -939,6 +946,7 @@ final class SileoInstaller {
         guard fm.fileExists(atPath: stagedDpkg.path), fm.fileExists(atPath: stagedApt.path) else {
             return fail("В архиве bootstrap нет usr/bin/dpkg или usr/bin/apt-get")
         }
+        log("bootstrap staging verified: usr/bin/dpkg and usr/bin/apt-get are present")
         progress(0.78)
 
         // 4. Раскладка bootstrap: сначала временный ucred launchd (uid 0, одна
@@ -950,6 +958,7 @@ final class SileoInstaller {
         var rootWriteOpen = false
         var rootWriteError: NSString?
         if RPJKrwIsReady() {
+            log("bootstrap: ucred elevation attempt begins")
             let (session, reason) = KernelPrivilegeEscalation.acquire()
             if let session = session {
                 elevation = session
@@ -957,6 +966,7 @@ final class SileoInstaller {
             } else {
                 let why = reason ?? "неизвестная причина"
                 log("bootstrap: ucred недоступен: \(why); пробуем sandbox-escape")
+                log("bootstrap: RPK root-write attempt begins")
                 if RPKBeginRootFileWrite(&rootWriteError) {
                     rootWriteOpen = true
                     let info = RPKRootFileWriteInfo()
