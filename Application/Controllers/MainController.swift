@@ -1484,9 +1484,12 @@ final class SileoInstallerViewController: UIViewController {
                 DiagnosticsManager.shared.log("[Installer] \(line)")
             }, progress: { [weak self] value in
                 self?.setStep(.bootstrap, state: .running, detail: String(format: "распаковка bootstrap: %.0f%%", value * 100))
-            }, completion: { [weak self] outcome in
+            }, startKernelAfterExtraction: true, completion: { [weak self] outcome in
                 guard let self = self else { return }
                 if outcome.success {
+                    if self.jailbreakManager.backend.isKernelReady {
+                        self.setStep(.kernel, state: .done, detail: "Kernel R/W активен")
+                    }
                     let destination = outcome.usedFallback
                         ? "Documents/jbroot (контейнер приложения)"
                         : SileoInstaller.installRoot
