@@ -154,14 +154,22 @@ static uint64_t RPKPointerForAccess(uint64_t raw, unsigned bits) {
     return bits == 42 ? (canonical & ~tagMask) | (raw & tagMask) : canonical;
 }
 
+// Диапазон адресов, которые ядро принимает в copy_validate_kernel_addr
+// (osfmk/mach/arm/vm_param.h): 39 бит (KTRR/CTRR) — [0xffffffdc00000000,
+// 0xfffffffbffffffff], 42 бита (ARM_LARGE_MEMORY) — [0xfffffe0000000000,
+// 0xfffffecfffffffff]. Адрес вне диапазона вызывает панику ядра при чтении.
 static BOOL RPKIsKernelPointer(uint64_t value, unsigned bits) {
     uint64_t canonical = RPKCanonicalize(value, bits);
     if (canonical == 0) return NO;
-    uint64_t top = canonical >> 32;
     if (bits == 39) {
-        return top >= UINT64_C(0xffffffc0) && top <= UINT64_C(0xfffffff0);
+        return canonical >= UINT64_C(0xffffffdc00000000) &&
+            canonical <= UINT64_C(0xfffffffbffffffff);
     }
-    return top >= UINT64_C(0xfffffc00) && top <= UINT64_C(0xfffffeff);
+    if (bits == 42) {
+        return canonical >= UINT64_C(0xfffffe0000000000) &&
+            canonical <= UINT64_C(0xfffffecfffffffff);
+    }
+    return NO;
 }
 
 static uint64_t RPKDecodeSMRPointer(uint64_t raw, unsigned bits) {
@@ -171,7 +179,12 @@ static uint64_t RPKDecodeSMRPointer(uint64_t raw, unsigned bits) {
         const uint64_t compact = UINT64_C(0xffffffffffffc000) & ~smrBit;
         const uint64_t pointer = UINT64_C(0xffffffffffffffe0) & ~smrBit;
         if ((value & smrBit) == 0) {
-            if (value) value = (value & compact) | smrBit;
+            if (value) {
+                // Малое число — не указатель: компактная ветка иначе даёт
+                // 0xffffffc000000000, и krw_kreadbuf паникует в copyio.
+                if ((value & UINT64_C(0x3f00000000)) == 0) return 0;
+                value = (value & compact) | smrBit;
+            }
         } else {
             value = (value & pointer) | smrBit;
         }
@@ -182,7 +195,9 @@ static uint64_t RPKDecodeSMRPointer(uint64_t raw, unsigned bits) {
     uint64_t value = raw & mask;
     if ((value & sign) == 0) {
         if (!value) return 0;
-        value = (value & ~UINT64_C(0x3fff) & ~sign) | sign;
+        uint64_t payload = value & ~UINT64_C(0x3fff) & ~sign;
+        if ((payload & UINT64_C(0x1ff00000000)) == 0) return 0;
+        value = payload | sign;
     } else {
         value &= ~UINT64_C(0x1f);
     }
