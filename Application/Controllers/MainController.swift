@@ -882,6 +882,11 @@ final class SileoInstallerViewController: UIViewController {
     /// Terminus (krw_init), затем сразу идёт bootstrap → Sileo → trust cache.
     private func automatedJailbreakStart() {
         guard !isInstalling else { return }
+        if KernelActivityGate.shared.isActive {
+            setStep(.kernel, state: .running, detail: "Terminus уже запускается — ждём завершения…")
+            waitForKernelThenInstall()
+            return
+        }
         if jailbreakManager.backend.isKernelReady {
             beginInstall()
             return
@@ -899,6 +904,7 @@ final class SileoInstallerViewController: UIViewController {
         kernelWaitTimer?.invalidate()
         kernelWaitTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
+            guard !KernelActivityGate.shared.isActive else { return }
             guard !self.jailbreakManager.isBusy else { return }
             self.kernelWaitTimer?.invalidate()
             self.kernelWaitTimer = nil

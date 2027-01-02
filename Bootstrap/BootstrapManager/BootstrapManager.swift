@@ -4,6 +4,39 @@ import Compression
 import Darwin
 import CryptoKit
 
+// MARK: - Kernel activity gate
+
+/// Флаг «сейчас идёт krw_init или krw_deinit». Terminus держит общий
+/// NSRecursiveLock на всё время инициализации (включая скачивание kernelcache
+/// и KASLR-раскрытие — десятки секунд), и любой вызов krw_is_ready() с главного
+/// потока (таймеры экранов) блокирует UI до конца init. Системный watchdog
+/// убивает зависшее приложение, а смерть процесса с уже запущенным эксплойтом
+/// Terminus роняет ядро (ребут). Пока флаг установлен, главный поток не трогает
+/// krw_is_ready().
+final class KernelActivityGate {
+    static let shared = KernelActivityGate()
+    private let lock = NSLock()
+    private var depth = 0
+
+    var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return depth > 0
+    }
+
+    func begin() {
+        lock.lock()
+        depth += 1
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        if depth > 0 { depth -= 1 }
+        lock.unlock()
+    }
+}
+
 // MARK: - Bootstrap Manager
 
 /// Отвечает за проверку окружения /var/jb.
@@ -256,6 +289,10 @@ final class SileoInstaller {
     static let embeddedBootstrapAsset = "ProcursusBootstrap"
     static let sileoPackageURL = URL(string: "https://github.com/Sileo/Sileo/releases/download/2.5.1/org.coolstar.sileo_2.5.1_iphoneos-arm64.deb")!
     static let installRoot = "/var/jb"
+    /// Смена владельца файлов через APFS fsnode (kernel R/W). Отключено после
+    /// паники ядра `zone bound checks` на iOS 27 во время установки Sileo:
+    /// файлы остаются владельцем mobile, права из tar (755 и т.п.) сохраняются.
+    static let fsnodeOwnershipEnabled = false
     static let expectedArchitecture = "iphoneos-arm64"
     /// SHA-256 официального ассета org.coolstar.sileo_2.5.1_iphoneos-arm64.deb с GitHub Releases.
     static let packageSHA256 = "8e3c90e5a7d32f4ca207a0ac30d3cfa8a13dca86a2b4e11cb3f9e5c68d7bc97a"
@@ -412,6 +449,57 @@ final class SileoInstaller {
             return payload
         }
         return nil
+    }
+
+    /// Распаковывает tar-член (zstd/zst, xz, gzip или несжатый tar) сразу в файл
+    /// на диске, частями по 4 МБ: распакованный Procursus tar (~103 МБ) не
+    /// держится в памяти целиком, а читается потом с диска при извлечении.
+    static func decompressTarToFile(name: String, payload: Data, destination: URL,
+                                    log: (String) -> Void) -> Bool {
+        let bytes: [UInt8]
+        if name.hasSuffix(".zst") || name.hasSuffix(".zstd") {
+            guard let raw = unzstd([UInt8](payload)), !raw.isEmpty else { return false }
+            bytes = raw
+        } else if let decoded = decompressTarMember(name: name, payload: payload), !decoded.isEmpty {
+            bytes = [UInt8](decoded)
+        } else {
+            return false
+        }
+        let fm = FileManager.default
+        fm.createFile(atPath: destination.path, contents: nil, attributes: nil)
+        guard let handle = try? FileHandle(forWritingTo: destination) else {
+            log("bootstrap: файл tar не открыт для записи: \(destination.path)")
+            return false
+        }
+        defer { try? handle.close() }
+        do {
+            let chunk = 4 << 20
+            var index = 0
+            while index < bytes.count {
+                let end = min(index + chunk, bytes.count)
+                try handle.write(contentsOf: Data(bytes[index..<end]))
+                index = end
+            }
+        } catch {
+            log("bootstrap: tar не записан: \(error.localizedDescription)")
+            return false
+        }
+        return true
+    }
+
+    /// Текущий phys_footprint процесса в МБ (для журнала — видно, близко ли jetsam).
+    static func memoryFootprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        let count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size /
+                                           MemoryLayout<natural_t>.size)
+        var countVar = count
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &countVar)
+            }
+        }
+        guard result == KERN_SUCCESS else { return -1 }
+        return Int(info.phys_footprint / (1024 * 1024))
     }
 
     /// Находит обычный файл с указанным нормализованным путём в tar-архиве.
@@ -771,6 +859,164 @@ final class SileoInstaller {
             default:
                 break
             }
+        }
+        log("tar: файлов \(files), каталогов \(dirs)")
+        return files
+    }
+
+    /// Потоковая распаковка tar из файла: читает архив блоками и пишет файлы
+    /// сразу на диск. Не держит 100+ МБ tar в памяти: при активной сессии
+    /// Terminus jetsam-убийство приложения без krw_deinit роняет ядро и
+    /// устройство перезагружается.
+    static func extractTarFile(at url: URL, into root: URL, log: (String) -> Void,
+                               progress: (Double) -> Void) throws -> Int {
+        let fm = FileManager.default
+        let attrs = try fm.attributesOfItem(atPath: url.path)
+        let total = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        guard total > 0 else {
+            throw NSError(domain: "SileoInstaller", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Пустой tar"])
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var consumed = 0
+        var files = 0
+        var dirs = 0
+        var entryIndex = 0
+        var longName: String?
+        var paxPath: String?
+        var lastReported = -1.0
+
+        func readExact(_ count: Int) throws -> Data {
+            var result = Data()
+            if count <= 0 { return result }
+            while result.count < count {
+                guard let chunk = try handle.read(upToCount: count - result.count),
+                      !chunk.isEmpty else {
+                    throw NSError(domain: "SileoInstaller", code: 2,
+                                  userInfo: [NSLocalizedDescriptionKey: "Обрезанный tar"])
+                }
+                result.append(chunk)
+            }
+            return result
+        }
+        func skip(_ count: Int) throws {
+            var remaining = count
+            while remaining > 0 {
+                let step = min(remaining, 1 << 20)
+                guard let chunk = try handle.read(upToCount: step), !chunk.isEmpty else {
+                    throw NSError(domain: "SileoInstaller", code: 2,
+                                  userInfo: [NSLocalizedDescriptionKey: "Обрезанный tar"])
+                }
+                remaining -= chunk.count
+            }
+        }
+        func copyPayload(to destination: URL, size: Int) throws {
+            try fm.createDirectory(at: destination.deletingLastPathComponent(),
+                                   withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destination.path) { try? fm.removeItem(at: destination) }
+            guard fm.createFile(atPath: destination.path, contents: nil) else {
+                throw NSError(domain: "SileoInstaller", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "Не удалось создать \(destination.path)"])
+            }
+            let out = try FileHandle(forWritingTo: destination)
+            defer { try? out.close() }
+            var remaining = size
+            while remaining > 0 {
+                let chunk = try readExact(min(remaining, 64 * 1024))
+                try out.write(contentsOf: chunk)
+                remaining -= chunk.count
+            }
+            try out.synchronize()
+        }
+
+        while consumed + 512 <= total {
+            let fraction = min(1.0, Double(consumed) / Double(max(total, 1)))
+            if fraction - lastReported >= 0.02 {
+                lastReported = fraction
+                progress(fraction)
+            }
+            let header = try autoreleasepool { try readExact(512) }
+            consumed += 512
+            let h = [UInt8](header)
+            if h.allSatisfy({ $0 == 0 }) { break }
+            entryIndex += 1
+            if entryIndex % 200 == 0 {
+                log("tar: записей \(entryIndex), смещение \(consumed)/\(total)")
+            }
+            let rawName = tarString(h, 0, 100)
+            let mode = tarOctal(h, 100, 8) ?? 0o644
+            let size = tarOctal(h, 124, 12) ?? 0
+            let type = h[156]
+            let linkName = tarString(h, 157, 100)
+            let prefix = tarString(h, 345, 155)
+            guard size <= total - consumed else {
+                throw NSError(domain: "SileoInstaller", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Обрезанный tar: запись выходит за пределы архива"])
+            }
+            let padded = ((size + 511) / 512) * 512
+            if type == 76 {
+                let payload = try readExact(size)
+                if let s = String(data: payload, encoding: .utf8) {
+                    longName = s.replacingOccurrences(of: "\0", with: "")
+                }
+                try skip(padded - size)
+                consumed += padded
+                continue
+            }
+            if type == 120 || type == 103 {
+                let payload = try readExact(size)
+                if let s = String(data: payload, encoding: .utf8) {
+                    for line in s.split(separator: "\n") {
+                        if let range = line.range(of: " path=") {
+                            paxPath = String(line[range.upperBound...])
+                        }
+                    }
+                }
+                try skip(padded - size)
+                consumed += padded
+                continue
+            }
+            var entryName = prefix.isEmpty ? rawName : prefix + "/" + rawName
+            if let name = longName { entryName = name; longName = nil }
+            if let name = paxPath { entryName = name; paxPath = nil }
+            var payloadConsumed = false
+            try autoreleasepool {
+                guard let relPath = normalizeTarPath(entryName) else { return }
+                let destination = root.appendingPathComponent(relPath)
+                switch type {
+                case 48, 0:
+                    try copyPayload(to: destination, size: size)
+                    try? fm.setAttributes([.posixPermissions: NSNumber(value: mode & 0o7777)],
+                                          ofItemAtPath: destination.path)
+                    payloadConsumed = true
+                    files += 1
+                case 53:
+                    try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                    dirs += 1
+                case 50:
+                    try fm.createDirectory(at: destination.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true)
+                    try? fm.removeItem(at: destination)
+                    try fm.createSymbolicLink(atPath: destination.path, withDestinationPath: linkName)
+                    files += 1
+                case 49:
+                    if let targetRel = normalizeTarPath(linkName) {
+                        let src = root.appendingPathComponent(targetRel)
+                        try? fm.removeItem(at: destination)
+                        try fm.createDirectory(at: destination.deletingLastPathComponent(),
+                                               withIntermediateDirectories: true)
+                        try? fm.copyItem(at: src, to: destination)
+                        files += 1
+                    }
+                default:
+                    break
+                }
+            }
+            if !payloadConsumed { try skip(size) }
+            consumed += size
+            try skip(padded - size)
+            consumed += padded - size
         }
         log("tar: файлов \(files), каталогов \(dirs)")
         return files
@@ -1279,9 +1525,11 @@ final class SileoInstaller {
     func installBootstrap(archiveURL: URL,
                           log: @escaping (String) -> Void,
                           progress: @escaping (Double) -> Void,
+                          startKernelAfterExtraction: Bool = false,
                           completion: @escaping (InstallOutcome) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = self.performBootstrapInstall(archiveURL: archiveURL, log: log) { value in
+            let outcome = self.performBootstrapInstall(archiveURL: archiveURL, log: log,
+                                                       startKernelAfterExtraction: startKernelAfterExtraction) { value in
                 DispatchQueue.main.async { progress(value) }
             }
             DispatchQueue.main.async { completion(outcome) }
@@ -1290,14 +1538,57 @@ final class SileoInstaller {
 
     private func performBootstrapInstall(archiveURL: URL,
                                          log: @escaping (String) -> Void,
-                                         progress: @escaping (Double) -> Void) -> InstallOutcome {
+                                         progress: @escaping (Double) -> Void,
+                                         startKernelAfterExtraction: Bool = false) -> InstallOutcome {
         func fail(_ message: String, root: String = SileoInstaller.installRoot,
                   fallback: Bool = false) -> InstallOutcome {
             InstallOutcome(success: false, installRoot: root, usedFallback: fallback, message: message)
         }
         let fm = FileManager.default
         let systemRoot = URL(fileURLWithPath: Self.installRoot, isDirectory: true)
-        let kernelReady = RPJKrwIsReady()
+
+        // Пока идёт userspace-этап (чтение архива, zstd, распаковка tar), сессия
+        // Terminus не нужна. Её socket carrier остаётся в ядре без работы, а при
+        // аварийном завершении приложения (jetsam/краш) закрытие сокета carrier
+        // без krw_deinit роняет ядро. Поэтому штатно останавливаем ядро на время
+        // распаковки и поднимаем Terminus заново перед записью в /var/jb.
+        let kernelWasReady = RPJKrwIsReady()
+        if kernelWasReady {
+            log("bootstrap: krw_deinit перед распаковкой (userspace-этап без активного ядра)")
+            KernelActivityGate.shared.begin()
+            _ = RPJKrwDeinit()
+            KernelActivityGate.shared.end()
+            log("bootstrap: krw_deinit выполнен, готов=\(RPJKrwIsReady())")
+        }
+        var kernelRestarted = !(kernelWasReady || startKernelAfterExtraction)
+        func restartKernelAfterExtraction() {
+            guard !kernelRestarted else { return }
+            kernelRestarted = true
+            guard !RPJKrwIsReady() else {
+                log("bootstrap: Terminus уже активен")
+                return
+            }
+            log("bootstrap: запуск Terminus (krw_init) после распаковки…")
+            KernelActivityGate.shared.begin()
+            defer { KernelActivityGate.shared.end() }
+            // Heartbeat: видно, что krw_init жив и сколько длится, даже когда
+            // Terminus молчит между своими строками лога.
+            let startedAt = Date()
+            let heartbeatQueue = DispatchQueue(label: "com.recplay.krw.init.heartbeat")
+            let heartbeat = DispatchSource.makeTimerSource(queue: heartbeatQueue)
+            heartbeat.schedule(deadline: .now() + 3, repeating: 3)
+            heartbeat.setEventHandler {
+                let elapsed = Int(Date().timeIntervalSince(startedAt))
+                DiagnosticsManager.shared.log("[KRW] krw_init идёт \(elapsed) с, память \(SileoInstaller.memoryFootprintMB()) МБ")
+            }
+            heartbeat.resume()
+            let status = RPJKrwInit { line in
+                DiagnosticsManager.shared.log("[KRW] \(line)")
+            }
+            heartbeat.cancel()
+            let ready = RPJKrwIsReady()
+            log("bootstrap: Terminus после распаковки: krw_init статус \(status), готов=\(ready)")
+        }
 
         // 1. Целостность скачанного архива: сигнатура zstd и SHA-256.
         let archive: Data
@@ -1333,36 +1624,53 @@ final class SileoInstaller {
             log("bootstrap: свободно \(freeMB) МБ, требуется \(neededMB) МБ")
         }
 
-        // 3. Распаковка zstd → tar → staging.
-        guard let tarData = Self.decompressTarMember(name: archiveURL.lastPathComponent, payload: archive),
-              !tarData.isEmpty else {
+        // 3. Распаковка zstd → tar-файл на диске → staging.
+        //
+        // Распакованный tar Procursus — около 103 МБ. Держим его в файле и
+        // извлекаем потоково: пик памяти при распаковке снижается с сотен
+        // мегабайт до единиц, и приложение с активной сессией Terminus
+        // (открытый сокет carrier) не рискует быть убитым jetsam.
+        let tarURL = workDirectory.appendingPathComponent("bootstrap-\(Self.bootstrapVersion).tar")
+        try? fm.removeItem(at: tarURL)
+        guard Self.decompressTarToFile(name: archiveURL.lastPathComponent,
+                                       payload: archive,
+                                       destination: tarURL,
+                                       log: log) else {
+            try? fm.removeItem(at: tarURL)
             return fail("Procursus bootstrap не распаковался (zstd → tar)")
         }
-        log("bootstrap: tar \(tarData.count) байт")
+        let tarAttrs = try? fm.attributesOfItem(atPath: tarURL.path)
+        let tarBytes = (tarAttrs?[.size] as? NSNumber)?.intValue ?? 0
+        log("bootstrap: tar \(tarBytes) байт, память \(Self.memoryFootprintMB()) МБ")
         let staging = workDirectory.appendingPathComponent("bootstrap-staging", isDirectory: true)
         try? fm.removeItem(at: staging)
         do {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             var lastLoggedExtractionPercent = -2
-            let files = try Self.extractTar(tarData, into: staging, log: log) { fraction in
+            let files = try Self.extractTarFile(at: tarURL, into: staging, log: log) { fraction in
                 let overallProgress = 0.05 + 0.70 * fraction
                 let percent = Int((overallProgress * 100).rounded())
                 if lastLoggedExtractionPercent < 0 || percent >= lastLoggedExtractionPercent + 2 {
                     lastLoggedExtractionPercent = percent
-                    log("bootstrap extraction checkpoint: \(percent)% (tar \(Int((fraction * 100).rounded()))%)")
+                    log("bootstrap extraction checkpoint: \(percent)% (tar \(Int((fraction * 100).rounded()))%), память \(Self.memoryFootprintMB()) МБ")
                 }
                 progress(overallProgress)
             }
-            log("bootstrap tar extraction complete: files \(files)")
+            log("bootstrap tar extraction complete: files \(files), память \(Self.memoryFootprintMB()) МБ")
         } catch {
+            try? fm.removeItem(at: tarURL)
+            restartKernelAfterExtraction()
             return fail("Распаковка bootstrap: \(Self.cleanError(error))")
         }
+        try? fm.removeItem(at: tarURL)
         let stagedDpkg = staging.appendingPathComponent("usr/bin/dpkg")
         let stagedApt = staging.appendingPathComponent("usr/bin/apt-get")
         guard fm.fileExists(atPath: stagedDpkg.path), fm.fileExists(atPath: stagedApt.path) else {
+            restartKernelAfterExtraction()
             return fail("В архиве bootstrap нет usr/bin/dpkg или usr/bin/apt-get")
         }
         log("bootstrap staging verified: usr/bin/dpkg and usr/bin/apt-get are present")
+        restartKernelAfterExtraction()
         progress(0.78)
 
         // 4. Раскладка bootstrap: сначала временный ucred launchd (uid 0, одна
@@ -1432,28 +1740,32 @@ final class SileoInstaller {
             var copied = 0
             var seen = 0
             while let src = enumerator.nextObject() as? URL {
-                let srcPath = src.standardizedFileURL.path
-                guard srcPath.hasPrefix(prefix) else { continue }
-                let rel = String(srcPath.dropFirst(prefix.count))
-                let dst = targetRoot.appendingPathComponent(rel)
-                var isDir: ObjCBool = false
-                let exists = fm.fileExists(atPath: srcPath, isDirectory: &isDir)
-                if exists && isDir.boolValue {
-                    try fm.createDirectory(at: dst, withIntermediateDirectories: true)
-                } else if let linkTarget = try? fm.destinationOfSymbolicLink(atPath: srcPath) {
-                    try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? fm.removeItem(at: dst)
-                    try fm.createSymbolicLink(atPath: dst.path, withDestinationPath: linkTarget)
-                } else {
-                    try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-                    try fm.copyItem(at: src, to: dst)
-                    copied += 1
-                }
-                seen += 1
-                if totalEntries > 0 {
-                    let share = Double(seen) / Double(totalEntries)
-                    progress(0.80 + 0.19 * min(1.0, share))
+                // Свой autoreleasepool на запись: десятки тысяч файлов bootstrap
+                // не должны копить autoreleased объекты Foundation до jetsam.
+                try autoreleasepool {
+                    let srcPath = src.standardizedFileURL.path
+                    guard srcPath.hasPrefix(prefix) else { return }
+                    let rel = String(srcPath.dropFirst(prefix.count))
+                    let dst = targetRoot.appendingPathComponent(rel)
+                    var isDir: ObjCBool = false
+                    let exists = fm.fileExists(atPath: srcPath, isDirectory: &isDir)
+                    if exists && isDir.boolValue {
+                        try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+                    } else if let linkTarget = try? fm.destinationOfSymbolicLink(atPath: srcPath) {
+                        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try? fm.removeItem(at: dst)
+                        try fm.createSymbolicLink(atPath: dst.path, withDestinationPath: linkTarget)
+                    } else {
+                        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+                        try fm.copyItem(at: src, to: dst)
+                        copied += 1
+                    }
+                    seen += 1
+                    if totalEntries > 0 {
+                        let share = Double(seen) / Double(totalEntries)
+                        progress(0.80 + 0.19 * min(1.0, share))
+                    }
                 }
             }
             return copied
@@ -1510,7 +1822,7 @@ final class SileoInstaller {
             }
         }
 
-        if kernelReady {
+        if RPJKrwIsReady() {
             let reason = fallbackReason ?? "каталог \(Self.installRoot) недоступен для записи"
             log("bootstrap: установка остановлена: \(reason)")
             return fail("Не удалось записать Procursus bootstrap в \(Self.installRoot): \(reason)")
@@ -1608,14 +1920,18 @@ final class SileoInstaller {
             // Sileo не сможет устанавливать пакеты через dpkg от root.
             try fm.setAttributes([.posixPermissions: NSNumber(value: 0o4755)],
                                  ofItemAtPath: giveMeRoot)
-            var ownerError: NSString?
-            if RPKSetFileOwner(giveMeRoot, 0, 0, &ownerError) {
-                log("giveMeRoot: владелец root:wheel, режим 4755")
+            if Self.fsnodeOwnershipEnabled {
+                var ownerError: NSString?
+                if RPKSetFileOwner(giveMeRoot, 0, 0, &ownerError) {
+                    log("giveMeRoot: владелец root:wheel, режим 4755")
+                } else {
+                    let reason = ownerError.map { $0 as String } ?? "неизвестная ошибка"
+                    throw NSError(domain: "SileoInstaller", code: 14,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                    "не удалось выставить giveMeRoot root:wheel: \(reason)"])
+                }
             } else {
-                let reason = ownerError.map { $0 as String } ?? "неизвестная ошибка"
-                throw NSError(domain: "SileoInstaller", code: 14,
-                              userInfo: [NSLocalizedDescriptionKey:
-                                "не удалось выставить giveMeRoot root:wheel: \(reason)"])
+                log("giveMeRoot: режим 4755 выставлен; смена владельца через fsnode отключена (iOS 27 SPTM)")
             }
         }
         log("скопировано файлов в \(targetRoot.path): \(copied)")
@@ -1909,13 +2225,17 @@ final class SileoInstaller {
         if owner != 0 || group != 0 || (permissions & 0o4000) == 0 {
             try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o4755)],
                                   ofItemAtPath: giveMeRoot.path)
-            var ownerError: NSString?
-            if RPKSetFileOwner(giveMeRoot.path, 0, 0, &ownerError) {
-                log("giveMeRoot: владелец root:wheel, режим 4755")
+            if Self.fsnodeOwnershipEnabled {
+                var ownerError: NSString?
+                if RPKSetFileOwner(giveMeRoot.path, 0, 0, &ownerError) {
+                    log("giveMeRoot: владелец root:wheel, режим 4755")
+                } else {
+                    let reason = ownerError.map { $0 as String } ?? "неизвестная ошибка"
+                    log("giveMeRoot: не удалось выставить root:wheel: \(reason)")
+                    return (false, "Не удалось выставить giveMeRoot root:wheel: \(reason)")
+                }
             } else {
-                let reason = ownerError.map { $0 as String } ?? "неизвестная ошибка"
-                log("giveMeRoot: не удалось выставить root:wheel: \(reason)")
-                return (false, "Не удалось выставить giveMeRoot root:wheel: \(reason)")
+                log("giveMeRoot: режим 4755 выставлен; смена владельца через fsnode отключена (iOS 27 SPTM)")
             }
         } else {
             log("giveMeRoot: уже root:wheel с setuid")
