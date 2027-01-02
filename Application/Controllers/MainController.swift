@@ -882,22 +882,17 @@ final class SileoInstallerViewController: UIViewController {
     /// Terminus (krw_init), затем сразу идёт bootstrap → Sileo → trust cache.
     private func automatedJailbreakStart() {
         guard !isInstalling else { return }
-        if KernelActivityGate.shared.isActive {
-            setStep(.kernel, state: .running, detail: "Terminus уже запускается — ждём завершения…")
-            waitForKernelThenInstall()
-            return
-        }
-        if jailbreakManager.backend.isKernelReady {
-            beginInstall()
-            return
-        }
-        if jailbreakManager.isBusy {
+        if KernelActivityGate.shared.isActive || jailbreakManager.isBusy {
             setStep(.kernel, state: .running, detail: "Terminus уже запускается — ждём завершения…")
             DiagnosticsManager.shared.log("[Installer] Terminus уже запускается: ждём krw_init и продолжаем автоматически.")
             waitForKernelThenInstall()
             return
         }
-        startKernelForInstall()
+        // Свежая установка начинается без сессии Terminus: загрузка и потоковая
+        // распаковка bootstrap идут в userspace, а Terminus поднимается один раз
+        // уже после распаковки — перед записью в /var/jb. Цикл krw_deinit →
+        // krw_init на устройстве приводил к панике ядра.
+        beginInstall()
     }
 
     private func waitForKernelThenInstall() {
@@ -1346,8 +1341,8 @@ final class SileoInstallerViewController: UIViewController {
         if jailbreakManager.backend.isKernelReady {
             setStep(.kernel, state: .done, detail: "Kernel R/W активен")
         } else {
-            setStep(.kernel, state: .idle, detail: "не активна — распаковка в Documents/jbroot")
-            DiagnosticsManager.shared.log("[Installer] Сессия Terminus не активна: Sileo будет распакован в контейнер приложения без записи в /var/jb.")
+            setStep(.kernel, state: .idle, detail: "не активна — запустится перед записью в /var/jb")
+            DiagnosticsManager.shared.log("[Installer] Сессия Terminus не активна: распаковка bootstrap пойдёт в userspace, Terminus поднимется один раз после неё перед записью в /var/jb.")
         }
         DiagnosticsManager.shared.log("[Installer] beginInstall: kernel_ready=\(jailbreakManager.backend.isKernelReady), bootstrap_installed=\(installer.isBootstrapInstalled()), root=\(SileoInstaller.installRoot)")
         if let sileoRoot = installer.installedSileoRoot(),
@@ -1482,6 +1477,20 @@ final class SileoInstallerViewController: UIViewController {
             self.setStep(.bootstrap, state: .running, detail: "распаковка bootstrap в \(SileoInstaller.installRoot)…")
             self.installer.installBootstrap(archiveURL: url, log: { line in
                 DiagnosticsManager.shared.log("[Installer] \(line)")
+                if line.contains("запуск Terminus (krw_init) после распаковки") {
+                    DispatchQueue.main.async {
+                        self.setStep(.kernel, state: .running,
+                                     detail: "krw_init: ANE / KASLR / socket carrier…")
+                    }
+                } else if line.contains("Terminus после распаковки: krw_init статус") {
+                    DispatchQueue.main.async {
+                        if self.jailbreakManager.backend.isKernelReady {
+                            self.setStep(.kernel, state: .done, detail: "Kernel R/W активен")
+                        } else {
+                            self.setStep(.kernel, state: .failed, detail: "Terminus не запустился после распаковки")
+                        }
+                    }
+                }
             }, progress: { [weak self] value in
                 self?.setStep(.bootstrap, state: .running, detail: String(format: "распаковка bootstrap: %.0f%%", value * 100))
             }, startKernelAfterExtraction: true, completion: { [weak self] outcome in
@@ -1783,7 +1792,30 @@ enum RespringHelper {
 
     /// Регистрирует установленный .app в LaunchServices (аналог uicache), чтобы
     /// иконка появилась на домашнем экране. Возвращает nil при успехе, иначе причину.
+    /// Если из обычного sandbox регистрация не удалась, повторяет её под
+    /// временным sandbox-escape через kernel R/W (когда сессия Terminus активна).
     static func registerApp(atBundlePath bundlePath: String) -> String? {
+        var lastError = registerAppOnce(atBundlePath: bundlePath)
+        if lastError == nil { return nil }
+        guard RPJKrwIsReady() else { return lastError }
+        let (session, _) = KernelPrivilegeEscalation.acquire()
+        if let session = session {
+            let retry = registerAppOnce(atBundlePath: bundlePath)
+            KernelPrivilegeEscalation.release(session)
+            if retry == nil { return nil }
+            lastError = "\(lastError ?? "?") → ucred launchd: \(retry ?? "?")"
+        }
+        var escapeError: NSString?
+        if RPKBeginRootFileWrite(&escapeError) {
+            let retry = registerAppOnce(atBundlePath: bundlePath)
+            RPKEndRootFileWrite()
+            if retry == nil { return nil }
+            lastError = "\(lastError ?? "?") → sandbox-escape: \(retry ?? "?")"
+        }
+        return lastError
+    }
+
+    private static func registerAppOnce(atBundlePath bundlePath: String) -> String? {
         if NSClassFromString("LSApplicationWorkspace") == nil {
             if let error = loadPrivateFramework("MobileCoreServices") {
                 if dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",

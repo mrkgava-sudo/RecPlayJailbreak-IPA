@@ -1547,24 +1547,17 @@ final class SileoInstaller {
         let fm = FileManager.default
         let systemRoot = URL(fileURLWithPath: Self.installRoot, isDirectory: true)
 
-        // Пока идёт userspace-этап (чтение архива, zstd, распаковка tar), сессия
-        // Terminus не нужна. Её socket carrier остаётся в ядре без работы, а при
-        // аварийном завершении приложения (jetsam/краш) закрытие сокета carrier
-        // без krw_deinit роняет ядро. Поэтому штатно останавливаем ядро на время
-        // распаковки и поднимаем Terminus заново перед записью в /var/jb.
-        let kernelWasReady = RPJKrwIsReady()
-        if kernelWasReady {
-            log("bootstrap: krw_deinit перед распаковкой (userspace-этап без активного ядра)")
-            KernelActivityGate.shared.begin()
-            _ = RPJKrwDeinit()
-            KernelActivityGate.shared.end()
-            log("bootstrap: krw_deinit выполнен, готов=\(RPJKrwIsReady())")
-        }
-        var kernelRestarted = !(kernelWasReady || startKernelAfterExtraction)
-        func restartKernelAfterExtraction() {
-            guard !kernelRestarted else { return }
-            kernelRestarted = true
+        // Сессию Terminus на время распаковки НЕ останавливаем: цикл
+        // krw_deinit → повторный krw_init перед установкой Sileo на устройстве
+        // приводил к панике ядра в copy_validate_kernel_addr (zone bound checks).
+        // Если сессии ещё нет (установка начата без Terminus), она поднимается
+        // ровно один раз после распаковки — перед записью в /var/jb.
+        var kernelReadyForWrite = RPJKrwIsReady()
+        let wantsKernel = kernelReadyForWrite || startKernelAfterExtraction
+        func ensureKernelAfterExtraction() {
+            guard wantsKernel, !kernelReadyForWrite else { return }
             guard !RPJKrwIsReady() else {
+                kernelReadyForWrite = true
                 log("bootstrap: Terminus уже активен")
                 return
             }
@@ -1587,6 +1580,7 @@ final class SileoInstaller {
             }
             heartbeat.cancel()
             let ready = RPJKrwIsReady()
+            kernelReadyForWrite = ready
             log("bootstrap: Terminus после распаковки: krw_init статус \(status), готов=\(ready)")
         }
 
@@ -1659,19 +1653,19 @@ final class SileoInstaller {
             log("bootstrap tar extraction complete: files \(files), память \(Self.memoryFootprintMB()) МБ")
         } catch {
             try? fm.removeItem(at: tarURL)
-            restartKernelAfterExtraction()
+            ensureKernelAfterExtraction()
             return fail("Распаковка bootstrap: \(Self.cleanError(error))")
         }
         try? fm.removeItem(at: tarURL)
         let stagedDpkg = staging.appendingPathComponent("usr/bin/dpkg")
         let stagedApt = staging.appendingPathComponent("usr/bin/apt-get")
         guard fm.fileExists(atPath: stagedDpkg.path), fm.fileExists(atPath: stagedApt.path) else {
-            restartKernelAfterExtraction()
+            ensureKernelAfterExtraction()
             return fail("В архиве bootstrap нет usr/bin/dpkg или usr/bin/apt-get")
         }
         log("bootstrap staging verified: usr/bin/dpkg and usr/bin/apt-get are present")
-        restartKernelAfterExtraction()
         progress(0.78)
+        ensureKernelAfterExtraction()
 
         // 4. Раскладка bootstrap: сначала временный ucred launchd (uid 0, одна
         // проверяемая запись указателя в proc_ro), затем резервно sandbox-escape
