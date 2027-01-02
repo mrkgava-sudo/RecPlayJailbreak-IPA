@@ -271,6 +271,376 @@ final class PackageManager {
         return (order, [], nil)
     }
 
+    /// Запись пакета из удалённого репозитория (Packages). Нужна для автозагрузки
+    /// недостающих зависимостей .deb из сети (Procursus/ElleKit/Chariz/SparkDev/BigBoss и др.).
+    struct RemotePackage {
+        let id: String
+        let version: String
+        let architecture: String
+        let filename: String
+        let baseURL: String
+        let depends: String
+        let provides: String
+    }
+
+    private struct RepositorySource {
+        let name: String
+        let packagesURL: String
+        let baseURL: String
+        let bzip2: Bool
+    }
+
+    private static let repositories: [RepositorySource] = [
+        RepositorySource(name: "Procursus 3000 main",
+                         packagesURL: "https://apt.procurs.us/dists/3000/main/binary-iphoneos-arm64/Packages",
+                         baseURL: "https://apt.procurs.us/", bzip2: false),
+        RepositorySource(name: "Procursus 3000 testing",
+                         packagesURL: "https://apt.procurs.us/dists/3000/testing/binary-iphoneos-arm64/Packages",
+                         baseURL: "https://apt.procurs.us/", bzip2: false),
+        RepositorySource(name: "ElleKit",
+                         packagesURL: "https://ellekit.space/Packages",
+                         baseURL: "https://ellekit.space/", bzip2: false),
+        RepositorySource(name: "Chariz",
+                         packagesURL: "https://repo.chariz.com/Packages",
+                         baseURL: "https://repo.chariz.com/", bzip2: false),
+        RepositorySource(name: "SparkDev",
+                         packagesURL: "https://sparkdev.me/Packages",
+                         baseURL: "https://sparkdev.me/", bzip2: false),
+        RepositorySource(name: "Havoc",
+                         packagesURL: "https://havoc.app/Packages",
+                         baseURL: "https://havoc.app/", bzip2: false),
+        RepositorySource(name: "Packix",
+                         packagesURL: "https://repo.packix.com/Packages",
+                         baseURL: "https://repo.packix.com/", bzip2: false),
+        RepositorySource(name: "BigBoss",
+                         packagesURL: "http://apt.thebigboss.org/repofiles/cydia/dists/stable/main/binary-iphoneos-arm/Packages.bz2",
+                         baseURL: "http://apt.thebigboss.org/repofiles/cydia/", bzip2: true),
+    ]
+
+    private static let remoteCacheLock = NSLock()
+    private static var remotePackagesCache: [String: [RemotePackage]] = [:]
+
+    private typealias BZ2DecompressFn = @convention(c) (UnsafeMutablePointer<CChar>?,
+        UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<CChar>?, UInt32, Int32, Int32) -> Int32
+
+    private static let bzip2DecompressFn: BZ2DecompressFn? = {
+        let handle = dlopen("/usr/lib/libbz2.1.0.dylib", RTLD_NOW)
+            ?? dlopen("/usr/lib/libbz2.dylib", RTLD_NOW)
+        guard let handle = handle, let symbol = dlsym(handle, "BZ2_bzBuffToBuffDecompress") else {
+            return nil
+        }
+        return unsafeBitCast(symbol, to: BZ2DecompressFn.self)
+    }()
+
+    private static func decompressBzip2(_ data: Data) -> Data? {
+        guard !data.isEmpty, let decompress = bzip2DecompressFn else { return nil }
+        let bzOK: Int32 = 0
+        let bzOutBuffFull: Int32 = -8
+        let bzConfigError: Int32 = -9
+        var capacity = max(data.count * 8, 2 * 1024 * 1024)
+        for _ in 0..<4 {
+            var output = Data(count: capacity)
+            var destSize = UInt32(capacity)
+            var source = data
+            let sourceCount = UInt32(source.count)
+            let rc: Int32 = source.withUnsafeMutableBytes { srcRaw in
+                output.withUnsafeMutableBytes { dstRaw in
+                    guard let srcBase = srcRaw.bindMemory(to: CChar.self).baseAddress,
+                          let dstBase = dstRaw.bindMemory(to: CChar.self).baseAddress else {
+                        return bzConfigError
+                    }
+                    return decompress(dstBase, &destSize, srcBase, sourceCount, 0, 0)
+                }
+            }
+            if rc == bzOK {
+                return output.prefix(Int(destSize))
+            }
+            if rc == bzOutBuffFull {
+                capacity *= 2
+                continue
+            }
+            return nil
+        }
+        return nil
+    }
+
+    private static func parseRemotePackages(_ text: String, baseURL: String) -> [RemotePackage] {
+        var result: [RemotePackage] = []
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        for paragraph in normalized.components(separatedBy: "\n\n") {
+            var fields: [String: String] = [:]
+            for line in paragraph.split(separator: "\n", omittingEmptySubsequences: true) {
+                if line.hasPrefix(" ") || line.hasPrefix("\t") { continue }
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+                let value = String(line[line.index(after: colon)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                fields[key] = value
+            }
+            guard let id = fields["Package"], !id.isEmpty,
+                  let filename = fields["Filename"], !filename.isEmpty else { continue }
+            result.append(RemotePackage(id: id,
+                                        version: fields["Version"] ?? "?",
+                                        architecture: fields["Architecture"] ?? "all",
+                                        filename: filename,
+                                        baseURL: baseURL,
+                                        depends: fields["Depends"] ?? "",
+                                        provides: fields["Provides"] ?? ""))
+        }
+        return result
+    }
+
+    private static func fetchRemotePackages(from repo: RepositorySource, log: (String) -> Void) -> [RemotePackage] {
+        remoteCacheLock.lock()
+        if let cached = remotePackagesCache[repo.name] {
+            remoteCacheLock.unlock()
+            return cached
+        }
+        remoteCacheLock.unlock()
+        guard let url = URL(string: repo.packagesURL) else { return [] }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 25
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let semaphore = DispatchSemaphore(value: 0)
+        var payload: Data?
+        var failure: String?
+        URLSession.shared.dataTask(with: request) { data, _, error in
+            payload = data
+            if let error = error { failure = error.localizedDescription }
+            semaphore.signal()
+        }.resume()
+        semaphore.wait()
+        guard var data = payload, !data.isEmpty else {
+            log("репозиторий \(repo.name): не загружен (\(failure ?? "пусто"))")
+            return []
+        }
+        if repo.bzip2 {
+            guard let unpacked = decompressBzip2(data) else {
+                log("репозиторий \(repo.name): bzip2 не распакован")
+                return []
+            }
+            data = unpacked
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        let parsed = parseRemotePackages(text, baseURL: repo.baseURL)
+        log("репозиторий \(repo.name): пакетов \(parsed.count)")
+        remoteCacheLock.lock()
+        remotePackagesCache[repo.name] = parsed
+        remoteCacheLock.unlock()
+        return parsed
+    }
+
+    private static func versionIsNewer(_ lhs: String, than rhs: String) -> Bool {
+        let l = lhs.split(whereSeparator: { !$0.isNumber }).map { Int($0) ?? 0 }
+        let r = rhs.split(whereSeparator: { !$0.isNumber }).map { Int($0) ?? 0 }
+        let count = max(l.count, r.count)
+        for index in 0..<count {
+            let lv = index < l.count ? l[index] : 0
+            let rv = index < r.count ? r[index] : 0
+            if lv != rv { return lv > rv }
+        }
+        return false
+    }
+
+    private static func remoteProvides(_ package: RemotePackage, name: String) -> Bool {
+        if package.id == name { return true }
+        for part in package.provides.split(separator: ",") {
+            var item = String(part).trimmingCharacters(in: .whitespaces)
+            if let paren = item.firstIndex(of: "(") {
+                item = String(item[..<paren]).trimmingCharacters(in: .whitespaces)
+            }
+            if item == name { return true }
+        }
+        return false
+    }
+
+    private static func findRemotePackage(named name: String, log: (String) -> Void) -> RemotePackage? {
+        for repo in repositories {
+            let packages = fetchRemotePackages(from: repo, log: log)
+            guard !packages.isEmpty else { continue }
+            var candidates = packages.filter { remoteProvides($0, name: name) }
+            if candidates.isEmpty { continue }
+            // Точное имя предпочтительнее Provides, iphoneos-arm64 предпочтительнее iphoneos-arm, свежая версия — старой.
+            candidates.sort { lhs, rhs in
+                let lExact = lhs.id == name
+                let rExact = rhs.id == name
+                if lExact != rExact { return lExact }
+                let lArch = lhs.architecture == "iphoneos-arm64" || lhs.architecture == "all"
+                let rArch = rhs.architecture == "iphoneos-arm64" || rhs.architecture == "all"
+                if lArch != rArch { return lArch }
+                return versionIsNewer(lhs.version, than: rhs.version)
+            }
+            if let found = candidates.first {
+                log("\(name): найден в \(repo.name) → \(found.id) \(found.version) [\(found.architecture)]")
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func firmwareAvailable(root: URL, installed: [String: Package]) -> Bool {
+        if installed["firmware"]?.isInstalled == true { return true }
+        if installed["base"]?.isInstalled == true || installed["darwintools"]?.isInstalled == true {
+            return true
+        }
+        let fm = FileManager.default
+        return fm.fileExists(atPath: root.appendingPathComponent("usr/libexec/firmware").path)
+            || fm.fileExists(atPath: root.appendingPathComponent("usr/bin/sw_vers").path)
+    }
+
+    private static func downloadRemoteDeb(_ package: RemotePackage, log: (String) -> Void) -> URL? {
+        let fm = FileManager.default
+        let cacheDir = registryDirectoryURL.appendingPathComponent("remote-cache", isDirectory: true)
+        do {
+            try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        let safeID = package.id.replacingOccurrences(of: "/", with: "_")
+        let safeVer = package.version.replacingOccurrences(of: "/", with: "_")
+        let destination = cacheDir.appendingPathComponent("\(safeID)_\(safeVer)_\(package.architecture).deb")
+        if fm.fileExists(atPath: destination.path),
+           let size = (try? fm.attributesOfItem(atPath: destination.path))?[.size] as? NSNumber,
+           size.intValue > 1024 {
+            return destination
+        }
+        var filename = package.filename
+        while filename.hasPrefix("/") { filename.removeFirst() }
+        guard let url = URL(string: package.baseURL + filename) else { return nil }
+        log("скачивание зависимости \(package.id) \(package.version) (\(url.host ?? "?"))…")
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        let semaphore = DispatchSemaphore(value: 0)
+        var payload: Data?
+        var failure: String?
+        URLSession.shared.dataTask(with: request) { data, _, error in
+            payload = data
+            if let error = error { failure = error.localizedDescription }
+            semaphore.signal()
+        }.resume()
+        semaphore.wait()
+        guard let data = payload, data.count > 64 else {
+            log("зависимость \(package.id) не скачана: \(failure ?? "пусто")")
+            return nil
+        }
+        do {
+            try? fm.removeItem(at: destination)
+            try data.write(to: destination, options: .atomic)
+            return destination
+        } catch {
+            log("запись \(destination.lastPathComponent) не удалась: \(SileoInstaller.cleanError(error))")
+            return nil
+        }
+    }
+
+    /// Рекурсивно скачивает и устанавливает зависимость из репозиториев.
+    private static func ensureRemoteDependency(named name: String,
+                                               root: URL,
+                                               installed: inout [String: Package],
+                                               visited: inout Set<String>,
+                                               depth: Int,
+                                               log: (String) -> Void) -> String? {
+        if installed[name]?.isInstalled == true { return nil }
+        if name == "firmware", firmwareAvailable(root: root, installed: installed) {
+            installed[name] = Package(id: name, name: "firmware", version: "bootstrap",
+                                      source: "virtual", isInstalled: true)
+            log("зависимость firmware: уже есть в bootstrap")
+            return nil
+        }
+        if depth > 24 { return "слишком глубокая цепочка зависимостей для \(name)" }
+        if visited.contains(name) {
+            // Цикл или уже обрабатывается: не считаем ошибкой, если пакет уже установлен.
+            return installed[name]?.isInstalled == true ? nil : nil
+        }
+        visited.insert(name)
+        guard let remote = findRemotePackage(named: name, log: log) else {
+            return "зависимость \(name) не найдена ни в одном репозитории"
+        }
+        if installed[remote.id]?.isInstalled == true {
+            installed[name] = Package(id: name, name: name, version: remote.version,
+                                      source: "remote", isInstalled: true)
+            return nil
+        }
+        log("зависимость \(name) → пакет \(remote.id) \(remote.version) [\(remote.architecture)]")
+        let clauses = dependencyClauses(from: remote.depends)
+        for clause in clauses {
+            if clause.contains(name) || clause.contains(remote.id) { continue }
+            var satisfied = false
+            for alternative in clause {
+                if installed[alternative]?.isInstalled == true { satisfied = true; break }
+                if alternative == "firmware", firmwareAvailable(root: root, installed: installed) {
+                    satisfied = true; break
+                }
+            }
+            if satisfied { continue }
+            let target = clause.first ?? name
+            if let error = ensureRemoteDependency(named: target, root: root, installed: &installed,
+                                                  visited: &visited, depth: depth + 1, log: log) {
+                return error
+            }
+        }
+        guard let debURL = downloadRemoteDeb(remote, log: log) else {
+            return "не удалось скачать \(remote.id) \(remote.version)"
+        }
+        let staging = workStagingURL()
+        do {
+            let unpacked = try unpackData(from: debURL, into: staging, log: log)
+            guard unpacked > 0 else {
+                try? FileManager.default.removeItem(at: staging)
+                return "в \(remote.id) нет файлов"
+            }
+            let copyResult = copyStagingToRoot(staging, root: root, log: log)
+            try? FileManager.default.removeItem(at: staging)
+            guard copyResult.success else {
+                return "установка зависимости \(remote.id): \(copyResult.message)"
+            }
+            let record = InstalledRecord(id: remote.id, name: remote.id, version: remote.version,
+                                         architecture: remote.architecture, depends: remote.depends,
+                                         rootPath: root.path, files: copyResult.files,
+                                         installedAt: Date())
+            var registry = loadRegistry()
+            registry.removeAll { $0.id == record.id && $0.rootPath == record.rootPath }
+            registry.append(record)
+            try saveRegistry(registry)
+            installed[remote.id] = Package(id: remote.id, name: remote.id, version: remote.version,
+                                           source: "remote", isInstalled: true,
+                                           dependencies: clauses.map { $0.first ?? "" })
+            installed[name] = Package(id: name, name: name, version: remote.version,
+                                      source: "remote", isInstalled: true)
+            log("зависимость установлена: \(remote.id) \(remote.version)")
+            return nil
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            return "распаковка зависимости \(remote.id): \(SileoInstaller.cleanError(error))"
+        }
+    }
+
+    /// Автоматически ставит недостающие зависимости пакета из репозиториев.
+    private static func installMissingDependencies(for info: DebInfo,
+                                                   root: URL,
+                                                   installed: inout [String: Package],
+                                                   log: (String) -> Void) -> String? {
+        var visited = Set<String>()
+        for clause in info.dependsClauses {
+            if clause.contains(info.id) { continue }
+            var satisfied = false
+            for alternative in clause {
+                if installed[alternative]?.isInstalled == true { satisfied = true; break }
+                if alternative == "firmware", firmwareAvailable(root: root, installed: installed) {
+                    satisfied = true; break
+                }
+            }
+            if satisfied { continue }
+            // Если есть уже установленная альтернатива, её и берём; иначе первую.
+            let target = clause.first(where: { installed[$0]?.isInstalled == true }) ?? clause[0]
+            if let error = ensureRemoteDependency(named: target, root: root, installed: &installed,
+                                                  visited: &visited, depth: 0, log: log) {
+                return error
+            }
+        }
+        return nil
+    }
+
     /// Разбирает /var/lib/dpkg/status: возвращает установленные пакеты bootstrap.
     static func parseDpkgStatus(_ text: String) -> [String: Package] {
         var result: [String: Package] = [:]
@@ -525,11 +895,6 @@ final class PackageManager {
             installed[record.id] = Package(id: record.id, name: record.name, version: record.version,
                                            source: "deb", isInstalled: true, dependencies: [])
         }
-        let resolution = Self.resolveDependencies(for: info, installed: installed)
-        if let error = resolution.error { return fail(error) }
-        guard let order = resolution.order else { return fail("Не удалось разрешить зависимости") }
-        log("Порядок установки: \(order.joined(separator: " → "))")
-
         let fm = FileManager.default
         if !fm.isWritableFile(atPath: root.path), RPJKrwIsReady(), elevation == nil {
             let (session, reason) = KernelPrivilegeEscalation.acquire()
@@ -543,6 +908,15 @@ final class PackageManager {
         guard fm.isWritableFile(atPath: root.path) else {
             return fail("Каталог \(root.path) недоступен для записи. Запустите Terminus (Start) и повторите установку.")
         }
+
+        if let dependencyError = Self.installMissingDependencies(for: info, root: root,
+                                                                 installed: &installed, log: log) {
+            return fail("Зависимости: \(dependencyError)")
+        }
+        let resolution = Self.resolveDependencies(for: info, installed: installed)
+        if let error = resolution.error { return fail(error) }
+        guard let order = resolution.order else { return fail("Не удалось разрешить зависимости") }
+        log("Порядок установки: \(order.joined(separator: " → "))")
 
         let staging = Self.workStagingURL()
         let unpacked: Int

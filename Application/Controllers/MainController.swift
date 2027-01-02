@@ -4,9 +4,8 @@ import Darwin
 import UniformTypeIdentifiers
 
 // MARK: - Main View Controller
-// Простой экран в духе Dopamine: карточка устройства, крупные стеклянные кнопки
-// (нативный Liquid Glass: UIGlassEffect и UIButton.Configuration.glass/prominentGlass),
-// карточка лога и блок авторов.
+// Экран-панель RecPlay: спокойный системный фон, крупная карточка состояния
+// ядра, плитки управления, сетка инструментов и журнал в отдельной секции.
 
 final class MainController: UIViewController {
     private let jailbreakManager: JailbreakManager
@@ -15,7 +14,7 @@ final class MainController: UIViewController {
     private let stackView: UIStackView = {
         let stack = UIStackView()
         stack.axis = .vertical
-        stack.spacing = 14
+        stack.spacing = 16
         stack.alignment = .fill
         stack.translatesAutoresizingMaskIntoConstraints = false
         return stack
@@ -27,65 +26,71 @@ final class MainController: UIViewController {
     private let logCard = GlassCardView()
     private let creditsCard = GlassCardView()
 
-    private lazy var startButton: UIButton = makeGlassButton(
-        title: "Start Terminus",
-        subtitle: "Kernel R/W · krw_init",
+    private lazy var startButton: UIButton = makeFeatureButton(
+        title: "Start",
+        subtitle: "krw_init · запуск Terminus",
         symbol: "bolt.fill",
-        tint: .systemGreen,
-        prominent: true,
+        tint: .white,
+        style: .filled(RPTheme.accent),
+        height: 104,
         action: #selector(startTapped(_:))
     )
-    private lazy var stopButton: UIButton = makeGlassButton(
+    private lazy var stopButton: UIButton = makeFeatureButton(
         title: "Stop",
-        subtitle: "восстановить ядро (krw_deinit)",
+        subtitle: "krw_deinit · восстановить ядро",
         symbol: "stop.fill",
-        tint: .systemRed,
-        prominent: true,
+        tint: RPTheme.danger,
+        style: .card,
+        height: 104,
         action: #selector(stopTapped(_:))
     )
-    private lazy var sileoButton: UIButton = makeGlassButton(
+    private lazy var sileoButton: UIButton = makeFeatureButton(
         title: "Установить Sileo",
+        subtitle: "Bootstrap + Sileo 2.5.1",
         symbol: "arrow.down.circle.fill",
-        tint: .systemTeal,
+        tint: RPTheme.teal,
         action: #selector(sileoInstallerTapped(_:))
     )
-    private lazy var packagesButton: UIButton = makeGlassButton(
-        title: "Менеджер пакетов",
+    private lazy var openSileoButton: UIButton = makeFeatureButton(
+        title: "Открыть Sileo",
+        subtitle: "Запуск после установки",
+        symbol: "play.circle.fill",
+        tint: RPTheme.purple,
+        action: #selector(openSileoTapped(_:))
+    )
+    private lazy var packagesButton: UIButton = makeFeatureButton(
+        title: "Пакеты",
+        subtitle: ".deb · зависимости",
         symbol: "shippingbox.fill",
-        tint: .systemOrange,
+        tint: RPTheme.warning,
         action: #selector(packageManagerTapped(_:))
     )
-    private lazy var tweaksButton: UIButton = makeGlassButton(
+    private lazy var tweaksButton: UIButton = makeFeatureButton(
         title: "Твики",
+        subtitle: "dylib · внедрение",
         symbol: "puzzlepiece.extension.fill",
-        tint: .systemPink,
+        tint: RPTheme.purple,
         action: #selector(tweakManagerTapped(_:))
-    )
-    private lazy var openSileoButton: UIButton = makeGlassButton(
-        title: "Открыть Sileo",
-        symbol: "play.circle.fill",
-        tint: .systemPurple,
-        action: #selector(openSileoTapped(_:))
     )
     private lazy var verifyButton: UIButton = makeGlassButton(
         title: "Проверить ядро",
         symbol: "checkmark.seal",
-        tint: .systemBlue,
+        tint: RPTheme.accent,
         action: #selector(verifyTapped(_:))
     )
     private lazy var bootstrapButton: UIButton = makeGlassButton(
         title: "Проверить /var/jb",
         symbol: "shippingbox",
-        tint: .systemIndigo,
+        tint: .label,
         action: #selector(bootstrapTapped(_:))
     )
-    private lazy var shareLogsButton: UIButton = makeGlassButton(
+    private lazy var shareLogsButton: UIButton = makeCompactButton(
         title: "Поделиться",
         symbol: "square.and.arrow.up",
-        tint: .secondaryLabel,
+        tint: .label,
         action: #selector(shareLogsTapped(_:))
     )
-    private lazy var clearLogsButton: UIButton = makeGlassButton(
+    private lazy var clearLogsButton: UIButton = makeCompactButton(
         title: "Очистить",
         symbol: "trash",
         tint: .secondaryLabel,
@@ -97,11 +102,10 @@ final class MainController: UIViewController {
         label.font = .systemFont(ofSize: 12, weight: .regular)
         label.textColor = .secondaryLabel
         label.numberOfLines = 0
-        label.text = "ВАЖНО:\n" +
-            "• Поддерживается только iOS 27.0–27.2.1 (уязвимость исправлена в iOS 27.3 beta 1, 24C5037i).\n" +
-            "• Первый холодный запуск требует Wi‑Fi: Terminus скачивает точный kernelcache и строит модели ANE. Обычное время — от десятков секунд до нескольких минут (не сворачивайте экран и не закрывайте приложение).\n" +
-            "• ОБЯЗАТЕЛЬНО нажимайте Stop перед выходом из приложения: закрытие сокета carrier до krw_deinit() может вызвать панику ядра.\n" +
-            "• Это kernel read/write (как Terminus upstream), а не полный rootless-джейлбрейк с /var/jb и твиками."
+        label.text = "• Поддерживается iOS 27.0–27.2.1 (исправлено в 27.3 beta 1, 24C5037i).\n" +
+            "• Первый холодный запуск требует Wi‑Fi: Terminus скачивает kernelcache и строит модели ANE — от десятков секунд до нескольких минут.\n" +
+            "• Перед выходом из приложения нажимайте Stop: закрытие сокета carrier без krw_deinit может вызвать панику ядра.\n" +
+            "• Это kernel read/write (Terminus), а не полный rootless-джейлбрейк."
         return label
     }()
 
@@ -149,12 +153,10 @@ final class MainController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "RecPlay Jailbreak"
-        navigationItem.largeTitleDisplayMode = .always
-        navigationController?.navigationBar.prefersLargeTitles = true
-        view.backgroundColor = .systemBackground
+        title = ""
+        navigationItem.largeTitleDisplayMode = .never
+        view.backgroundColor = RPTheme.background
 
-        addBackgroundGlow()
         setupLayout()
 
         creditsTextView.attributedText = makeCreditsText()
@@ -173,6 +175,7 @@ final class MainController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        navigationController?.setNavigationBarHidden(true, animated: animated)
         refreshPassiveStatus()
         startStatusTimer()
     }
@@ -185,62 +188,68 @@ final class MainController: UIViewController {
 
     // MARK: - Styling
 
-    private func addBackgroundGlow() {
-        let glowGreen = UIView()
-        glowGreen.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.16)
-        glowGreen.layer.cornerRadius = 150
-        glowGreen.isUserInteractionEnabled = false
-        glowGreen.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(glowGreen)
+    private func makeFeatureButton(title: String,
+                                   subtitle: String? = nil,
+                                   symbol: String,
+                                   tint: UIColor,
+                                   style: RPFeatureButton.Style = .card,
+                                   height: CGFloat = 96,
+                                   action: Selector) -> UIButton {
+        let button = RPFeatureButton(title: title, subtitle: subtitle, symbol: symbol,
+                                     tint: tint, style: style, height: height)
+        button.addTarget(self, action: action, for: .touchUpInside)
+        return button
+    }
 
-        let glowIndigo = UIView()
-        glowIndigo.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.14)
-        glowIndigo.layer.cornerRadius = 170
-        glowIndigo.isUserInteractionEnabled = false
-        glowIndigo.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(glowIndigo)
-
-        NSLayoutConstraint.activate([
-            glowGreen.widthAnchor.constraint(equalToConstant: 300),
-            glowGreen.heightAnchor.constraint(equalToConstant: 300),
-            glowGreen.centerXAnchor.constraint(equalTo: view.centerXAnchor, constant: -110),
-            glowGreen.topAnchor.constraint(equalTo: view.topAnchor, constant: -120),
-
-            glowIndigo.widthAnchor.constraint(equalToConstant: 340),
-            glowIndigo.heightAnchor.constraint(equalToConstant: 340),
-            glowIndigo.centerXAnchor.constraint(equalTo: view.centerXAnchor, constant: 130),
-            glowIndigo.topAnchor.constraint(equalTo: view.topAnchor, constant: 260),
-        ])
+    private func makeCompactButton(title: String, symbol: String, tint: UIColor,
+                                   action: Selector) -> UIButton {
+        var config: UIButton.Configuration = .glass()
+        config.title = title
+        config.image = UIImage(systemName: symbol)
+        config.imagePadding = 6
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+            return outgoing
+        }
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
+        let button = UIButton(type: .system)
+        button.configuration = config
+        button.tintColor = tint
+        button.addTarget(self, action: action, for: .touchUpInside)
+        return button
     }
 
     private func makeGlassButton(title: String, subtitle: String? = nil, symbol: String,
                                  tint: UIColor, prominent: Bool = false,
                                  action: Selector) -> UIButton {
-        var config: UIButton.Configuration = prominent ? .prominentGlass() : .glass()
-        config.title = title
-        config.subtitle = subtitle
-        config.image = UIImage(systemName: symbol)
-        config.imagePadding = 10
-        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var outgoing = incoming
-            outgoing.font = UIFont.systemFont(ofSize: prominent ? 17 : 15, weight: .semibold)
-            return outgoing
-        }
-        if subtitle != nil {
-            config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-                var outgoing = incoming
-                outgoing.font = UIFont.systemFont(ofSize: 11, weight: .medium)
-                return outgoing
-            }
-        }
+        return RPUI.makeButton(title: title, subtitle: subtitle, symbol: symbol, tint: tint,
+                               prominent: prominent, target: self, action: action)
+    }
 
-        let button = UIButton(type: .system)
-        button.configuration = config
-        button.tintColor = tint
-        button.addTarget(self, action: action, for: .touchUpInside)
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: prominent ? 58 : 50).isActive = true
-        return button
+    private func makePageHeader() -> UIView {
+        let eyebrow = UILabel()
+        eyebrow.font = .systemFont(ofSize: 11, weight: .semibold)
+        eyebrow.textColor = RPTheme.accent
+        eyebrow.text = "RECPLAY STUDIO"
+
+        let title = UILabel()
+        title.font = .systemFont(ofSize: 32, weight: .bold)
+        title.textColor = .label
+        title.text = "Jailbreak Console"
+
+        let subtitle = UILabel()
+        subtitle.font = .systemFont(ofSize: 13, weight: .regular)
+        subtitle.textColor = .secondaryLabel
+        subtitle.numberOfLines = 0
+        subtitle.text = "Terminus kernel R/W для iOS 27 · Sileo, пакеты и твики"
+
+        let stack = UIStackView(arrangedSubviews: [eyebrow, title, subtitle])
+        stack.axis = .vertical
+        stack.spacing = 3
+        stack.setCustomSpacing(2, after: eyebrow)
+        return stack
     }
 
     private func makeCreditsText() -> NSAttributedString {
@@ -287,6 +296,7 @@ final class MainController: UIViewController {
     private func setupLayout() {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.alwaysBounceVertical = true
+        scrollView.showsVerticalScrollIndicator = false
         scrollView.backgroundColor = .clear
         view.addSubview(scrollView)
         scrollView.addSubview(stackView)
@@ -297,69 +307,120 @@ final class MainController: UIViewController {
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
-            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
-            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
-            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
-            stackView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
+            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
+            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: RPTheme.pageInset),
+            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -RPTheme.pageInset),
+            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28),
+            stackView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -RPTheme.pageInset * 2),
         ])
+
+        // Start / Stop — две крупные плитки управления.
+        let controlsRow = UIStackView(arrangedSubviews: [startButton, stopButton])
+        controlsRow.axis = .horizontal
+        controlsRow.spacing = 12
+        controlsRow.distribution = .fillEqually
+
+        // Инструменты — сетка 2×2.
+        func makeToolsRow(_ left: UIButton, _ right: UIButton) -> UIStackView {
+            let row = UIStackView(arrangedSubviews: [left, right])
+            row.axis = .horizontal
+            row.spacing = 12
+            row.distribution = .fillEqually
+            return row
+        }
 
         let diagnosticsRow = UIStackView(arrangedSubviews: [verifyButton, bootstrapButton])
         diagnosticsRow.axis = .horizontal
         diagnosticsRow.spacing = 10
         diagnosticsRow.distribution = .fillEqually
 
-        let logsRow = UIStackView(arrangedSubviews: [shareLogsButton, clearLogsButton])
-        logsRow.axis = .horizontal
-        logsRow.spacing = 10
-        logsRow.distribution = .fillEqually
-
+        // Карточка «Важно».
+        let warningIcon = RPIconBadge(symbol: "exclamationmark.triangle.fill", tint: RPTheme.warning, side: 28, pointSize: 13)
+        let warningTitle = UILabel()
+        warningTitle.font = .systemFont(ofSize: 14, weight: .semibold)
+        warningTitle.textColor = .label
+        warningTitle.text = "Важно"
+        let warningHeader = UIStackView(arrangedSubviews: [warningIcon, warningTitle])
+        warningHeader.axis = .horizontal
+        warningHeader.spacing = 10
+        warningHeader.alignment = .center
         warningLabel.translatesAutoresizingMaskIntoConstraints = false
-        warningCard.contentView.addSubview(warningLabel)
+        let warningStack = UIStackView(arrangedSubviews: [warningHeader, warningLabel])
+        warningStack.axis = .vertical
+        warningStack.spacing = 10
+        warningStack.translatesAutoresizingMaskIntoConstraints = false
+        warningCard.contentView.addSubview(warningStack)
         NSLayoutConstraint.activate([
-            warningLabel.topAnchor.constraint(equalTo: warningCard.contentView.topAnchor, constant: 16),
-            warningLabel.leadingAnchor.constraint(equalTo: warningCard.contentView.leadingAnchor, constant: 18),
-            warningLabel.trailingAnchor.constraint(equalTo: warningCard.contentView.trailingAnchor, constant: -18),
-            warningLabel.bottomAnchor.constraint(equalTo: warningCard.contentView.bottomAnchor, constant: -16),
+            warningStack.topAnchor.constraint(equalTo: warningCard.contentView.topAnchor, constant: 16),
+            warningStack.leadingAnchor.constraint(equalTo: warningCard.contentView.leadingAnchor, constant: 16),
+            warningStack.trailingAnchor.constraint(equalTo: warningCard.contentView.trailingAnchor, constant: -16),
+            warningStack.bottomAnchor.constraint(equalTo: warningCard.contentView.bottomAnchor, constant: -16),
         ])
 
-        logCard.contentView.addSubview(logTextView)
+        // Журнал: заголовок с действиями и консоль на внутренней поверхности.
+        let logTitle = UILabel()
+        logTitle.font = .systemFont(ofSize: 14, weight: .semibold)
+        logTitle.textColor = .label
+        logTitle.text = "Журнал событий"
+        let logHeader = UIStackView(arrangedSubviews: [logTitle, shareLogsButton, clearLogsButton])
+        logHeader.axis = .horizontal
+        logHeader.spacing = 8
+        logHeader.alignment = .center
+        logTitle.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let logContainer = UIView()
+        logContainer.backgroundColor = RPTheme.elevated
+        logContainer.layer.cornerRadius = RPTheme.innerRadius
+        logContainer.layer.cornerCurve = .continuous
+        logContainer.layer.borderWidth = 1
+        logContainer.layer.borderColor = RPTheme.stroke.cgColor
+        logContainer.translatesAutoresizingMaskIntoConstraints = false
+        logTextView.translatesAutoresizingMaskIntoConstraints = false
+        logTextView.textColor = .label
+        logContainer.addSubview(logTextView)
         NSLayoutConstraint.activate([
-            logTextView.topAnchor.constraint(equalTo: logCard.contentView.topAnchor, constant: 12),
-            logTextView.leadingAnchor.constraint(equalTo: logCard.contentView.leadingAnchor, constant: 14),
-            logTextView.trailingAnchor.constraint(equalTo: logCard.contentView.trailingAnchor, constant: -14),
-            logTextView.bottomAnchor.constraint(equalTo: logCard.contentView.bottomAnchor, constant: -12),
-            logTextView.heightAnchor.constraint(equalToConstant: 220),
+            logTextView.topAnchor.constraint(equalTo: logContainer.topAnchor, constant: 10),
+            logTextView.leadingAnchor.constraint(equalTo: logContainer.leadingAnchor, constant: 10),
+            logTextView.trailingAnchor.constraint(equalTo: logContainer.trailingAnchor, constant: -10),
+            logTextView.bottomAnchor.constraint(equalTo: logContainer.bottomAnchor, constant: -10),
+            logTextView.heightAnchor.constraint(equalToConstant: 200),
         ])
 
-        let creditsTitle = UILabel()
-        creditsTitle.font = .systemFont(ofSize: 11, weight: .semibold)
-        creditsTitle.textColor = .secondaryLabel
-        creditsTitle.text = "АВТОРЫ"
+        let logStack = UIStackView(arrangedSubviews: [logHeader, logContainer])
+        logStack.axis = .vertical
+        logStack.spacing = 12
+        logStack.translatesAutoresizingMaskIntoConstraints = false
+        logCard.contentView.addSubview(logStack)
+        NSLayoutConstraint.activate([
+            logStack.topAnchor.constraint(equalTo: logCard.contentView.topAnchor, constant: 14),
+            logStack.leadingAnchor.constraint(equalTo: logCard.contentView.leadingAnchor, constant: 14),
+            logStack.trailingAnchor.constraint(equalTo: logCard.contentView.trailingAnchor, constant: -14),
+            logStack.bottomAnchor.constraint(equalTo: logCard.contentView.bottomAnchor, constant: -14),
+        ])
 
-        let creditsStack = UIStackView(arrangedSubviews: [creditsTitle, creditsTextView])
-        creditsStack.axis = .vertical
-        creditsStack.spacing = 6
-        creditsStack.translatesAutoresizingMaskIntoConstraints = false
+        let creditsTitle = RPUI.sectionHeader("Авторы")
+        let creditsStack = RPUI.cardBodyStack([creditsTitle, creditsTextView], spacing: 8)
         creditsCard.contentView.addSubview(creditsStack)
         NSLayoutConstraint.activate([
             creditsStack.topAnchor.constraint(equalTo: creditsCard.contentView.topAnchor, constant: 14),
-            creditsStack.leadingAnchor.constraint(equalTo: creditsCard.contentView.leadingAnchor, constant: 18),
-            creditsStack.trailingAnchor.constraint(equalTo: creditsCard.contentView.trailingAnchor, constant: -18),
+            creditsStack.leadingAnchor.constraint(equalTo: creditsCard.contentView.leadingAnchor, constant: 16),
+            creditsStack.trailingAnchor.constraint(equalTo: creditsCard.contentView.trailingAnchor, constant: -16),
             creditsStack.bottomAnchor.constraint(equalTo: creditsCard.contentView.bottomAnchor, constant: -14),
         ])
 
+        stackView.addArrangedSubview(makePageHeader())
         stackView.addArrangedSubview(deviceInfoCard)
         stackView.addArrangedSubview(statusView)
-        stackView.addArrangedSubview(startButton)
-        stackView.addArrangedSubview(stopButton)
-        stackView.addArrangedSubview(sileoButton)
-        stackView.addArrangedSubview(openSileoButton)
-        stackView.addArrangedSubview(packagesButton)
-        stackView.addArrangedSubview(tweaksButton)
+        stackView.addArrangedSubview(controlsRow)
+        stackView.setCustomSpacing(24, after: controlsRow)
+        stackView.addArrangedSubview(RPUI.sectionHeader("Инструменты"))
+        stackView.addArrangedSubview(makeToolsRow(sileoButton, openSileoButton))
+        stackView.addArrangedSubview(makeToolsRow(packagesButton, tweaksButton))
+        stackView.setCustomSpacing(24, after: stackView.arrangedSubviews.last!)
+        stackView.addArrangedSubview(RPUI.sectionHeader("Диагностика"))
         stackView.addArrangedSubview(diagnosticsRow)
-        stackView.addArrangedSubview(logsRow)
         stackView.addArrangedSubview(warningCard)
+        stackView.setCustomSpacing(24, after: warningCard)
         stackView.addArrangedSubview(logCard)
         stackView.addArrangedSubview(creditsCard)
     }
@@ -424,6 +485,9 @@ final class MainController: UIViewController {
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
+            for line in SileoLauncher.prepareBundleForLaunch(atBundlePath: bundlePath) {
+                DiagnosticsManager.shared.log("[Boot] \(line)")
+            }
             if let error = RespringHelper.registerApp(atBundlePath: bundlePath) {
                 let text = "Sileo.app есть в /var/jb, но регистрация в LaunchServices не удалась: \(error)"
                 DiagnosticsManager.shared.log("[Boot] " + text)
@@ -492,11 +556,17 @@ final class MainController: UIViewController {
                                                   preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "OK", style: .default))
                     if canRespring {
-                        alert.addAction(UIAlertAction(title: "Респринг SpringBoard", style: .default) { _ in
-                            if let error = RespringHelper.respring() {
-                                DiagnosticsManager.shared.log("[Boot] Респринг не выполнен: \(error)")
-                            } else {
-                                DiagnosticsManager.shared.log("[Boot] Запрос респринга SpringBoard отправлен.")
+                        alert.addAction(UIAlertAction(title: "Респринг SpringBoard", style: .default) { [weak self] _ in
+                            self?.jailbreakManager.stopKernelAccess { success in
+                                guard success else {
+                                    DiagnosticsManager.shared.log("[Boot] Респринг отменён: Terminus не остановлен.")
+                                    return
+                                }
+                                if let error = RespringHelper.respring() {
+                                    DiagnosticsManager.shared.log("[Boot] Респринг не выполнен: \(error)")
+                                } else {
+                                    DiagnosticsManager.shared.log("[Boot] Запрос респринга SpringBoard отправлен.")
+                                }
                             }
                         })
                     }
@@ -620,6 +690,7 @@ final class SileoInstallerViewController: UIViewController {
 
     private var statusLabels: [Int: UILabel] = [:]
     private var iconViews: [Int: UIImageView] = [:]
+    private var spinners: [Int: UIActivityIndicatorView] = [:]
     private var isInstalling = false
 
     private let resultLabel: UILabel = {
@@ -628,14 +699,14 @@ final class SileoInstallerViewController: UIViewController {
         label.textColor = .secondaryLabel
         label.numberOfLines = 0
         label.textAlignment = .center
-        label.text = "Установка в /var/jb: Procursus bootstrap + Sileo 2.5.1 (org.coolstar.sileo)."
+        label.text = "Procursus bootstrap + Sileo 2.5.1 · установка в /var/jb"
         return label
     }()
 
     private lazy var installButton: UIButton = makeInstallerButton(
         title: "Установить Sileo",
         symbol: "arrow.down.circle.fill",
-        tint: .systemGreen,
+        tint: RPTheme.accent,
         prominent: true,
         action: #selector(installTapped)
     )
@@ -653,7 +724,7 @@ final class SileoInstallerViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Установщик Sileo"
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = RPTheme.background
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Закрыть", style: .plain,
                                                             target: self, action: #selector(closeTapped))
 
@@ -670,27 +741,14 @@ final class SileoInstallerViewController: UIViewController {
 
     private func makeInstallerButton(title: String, symbol: String, tint: UIColor,
                                      prominent: Bool, action: Selector) -> UIButton {
-        var config: UIButton.Configuration = prominent ? .prominentGlass() : .glass()
-        config.title = title
-        config.image = UIImage(systemName: symbol)
-        config.imagePadding = 10
-        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var outgoing = incoming
-            outgoing.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
-            return outgoing
-        }
-        let button = UIButton(type: .system)
-        button.configuration = config
-        button.tintColor = tint
-        button.addTarget(self, action: action, for: .touchUpInside)
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
-        return button
+        return RPUI.makeButton(title: title, symbol: symbol, tint: tint,
+                               prominent: prominent, target: self, action: action)
     }
 
     private func setupLayout() {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.alwaysBounceVertical = true
+        scrollView.showsVerticalScrollIndicator = false
         view.addSubview(scrollView)
         scrollView.addSubview(stackView)
 
@@ -700,53 +758,67 @@ final class SileoInstallerViewController: UIViewController {
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
-            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
-            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
-            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
-            stackView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
+            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
+            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: RPTheme.pageInset),
+            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -RPTheme.pageInset),
+            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28),
+            stackView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -RPTheme.pageInset * 2),
         ])
 
+        // Шапка пакета.
+        let badge = RPIconBadge(symbol: "shippingbox.fill", tint: RPTheme.accent, side: 52, pointSize: 22)
         let infoTitle = UILabel()
-        infoTitle.font = .systemFont(ofSize: 20, weight: .bold)
+        infoTitle.font = .systemFont(ofSize: 22, weight: .bold)
         infoTitle.textColor = .label
         infoTitle.text = "Sileo \(SileoInstaller.packageVersion)"
 
         let infoSubtitle = UILabel()
-        infoSubtitle.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        infoSubtitle.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         infoSubtitle.textColor = .secondaryLabel
         infoSubtitle.numberOfLines = 0
-        infoSubtitle.text = "\(SileoInstaller.packageIdentifier) · iphoneos-arm64\nProcursus bootstrap с apt.procurs.us + официальный .deb с GitHub, установка в \(SileoInstaller.installRoot) или в Documents/jbroot"
+        infoSubtitle.text = "\(SileoInstaller.packageIdentifier) · iphoneos-arm64"
+
+        let titleStack = UIStackView(arrangedSubviews: [infoTitle, infoSubtitle])
+        titleStack.axis = .vertical
+        titleStack.spacing = 3
+        let headerRow = UIStackView(arrangedSubviews: [badge, titleStack])
+        headerRow.axis = .horizontal
+        headerRow.spacing = 14
+        headerRow.alignment = .center
 
         let infoNote = UILabel()
         infoNote.font = .systemFont(ofSize: 12, weight: .regular)
         infoNote.textColor = .secondaryLabel
         infoNote.numberOfLines = 0
-        infoNote.text = "Установщик скачивает rootless Procursus bootstrap (dpkg, apt, coreutils; проверка SHA-256 и свободного места) и официальный .deb Sileo 2.5.1, распаковывает и раскладывает их в /var/jb. Если sandbox не даёт писать в /var, файлы сохраняются в Documents/jbroot (папка приложения видна в Files). После установки cdhash Sileo добавляется в AMFI trust cache ядра и Sileo.app регистрируется в LaunchServices — затем можно нажать «Открыть Sileo»."
+        infoNote.text = "Rootless Procursus bootstrap с apt.procurs.us и официальный .deb Sileo 2.5.1. Установка в \(SileoInstaller.installRoot), при недоступности sandbox — в Documents/jbroot. После копирования cdhash добавляется в AMFI trust cache, приложение регистрируется в LaunchServices и выполняется респринг."
 
-        let infoStack = UIStackView(arrangedSubviews: [infoTitle, infoSubtitle, infoNote])
-        infoStack.axis = .vertical
-        infoStack.spacing = 6
-        infoStack.translatesAutoresizingMaskIntoConstraints = false
+        let infoStack = RPUI.cardBodyStack([headerRow, infoNote], spacing: 12)
         infoCard.contentView.addSubview(infoStack)
         NSLayoutConstraint.activate([
             infoStack.topAnchor.constraint(equalTo: infoCard.contentView.topAnchor, constant: 16),
-            infoStack.leadingAnchor.constraint(equalTo: infoCard.contentView.leadingAnchor, constant: 18),
-            infoStack.trailingAnchor.constraint(equalTo: infoCard.contentView.trailingAnchor, constant: -18),
+            infoStack.leadingAnchor.constraint(equalTo: infoCard.contentView.leadingAnchor, constant: 16),
+            infoStack.trailingAnchor.constraint(equalTo: infoCard.contentView.trailingAnchor, constant: -16),
             infoStack.bottomAnchor.constraint(equalTo: infoCard.contentView.bottomAnchor, constant: -16),
         ])
 
+        // Таймлайн этапов.
+        let stepsHeader = RPUI.sectionHeader("Этапы установки", subtitle: "Шаги выполняются последовательно")
+        stepsHeader.translatesAutoresizingMaskIntoConstraints = false
         let rows = SileoInstallStage.allCases.map { makeStepRow($0) }
         let stepsStack = UIStackView(arrangedSubviews: rows)
         stepsStack.axis = .vertical
-        stepsStack.spacing = 14
+        stepsStack.spacing = 16
         stepsStack.translatesAutoresizingMaskIntoConstraints = false
-        stepsCard.contentView.addSubview(stepsStack)
+        let stepsContent = UIStackView(arrangedSubviews: [stepsHeader, stepsStack])
+        stepsContent.axis = .vertical
+        stepsContent.spacing = 14
+        stepsContent.translatesAutoresizingMaskIntoConstraints = false
+        stepsCard.contentView.addSubview(stepsContent)
         NSLayoutConstraint.activate([
-            stepsStack.topAnchor.constraint(equalTo: stepsCard.contentView.topAnchor, constant: 16),
-            stepsStack.leadingAnchor.constraint(equalTo: stepsCard.contentView.leadingAnchor, constant: 18),
-            stepsStack.trailingAnchor.constraint(equalTo: stepsCard.contentView.trailingAnchor, constant: -18),
-            stepsStack.bottomAnchor.constraint(equalTo: stepsCard.contentView.bottomAnchor, constant: -16),
+            stepsContent.topAnchor.constraint(equalTo: stepsCard.contentView.topAnchor, constant: 16),
+            stepsContent.leadingAnchor.constraint(equalTo: stepsCard.contentView.leadingAnchor, constant: 16),
+            stepsContent.trailingAnchor.constraint(equalTo: stepsCard.contentView.trailingAnchor, constant: -16),
+            stepsContent.bottomAnchor.constraint(equalTo: stepsCard.contentView.bottomAnchor, constant: -16),
         ])
 
         stackView.addArrangedSubview(infoCard)
@@ -758,12 +830,25 @@ final class SileoInstallerViewController: UIViewController {
     private func makeStepRow(_ stage: SileoInstallStage) -> UIView {
         let icon = UIImageView(image: UIImage(systemName: "circle"))
         icon.tintColor = .tertiaryLabel
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        icon.contentMode = .scaleAspectFit
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 22).isActive = true
+
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.color = RPTheme.accent
+        spinner.hidesWhenStopped = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        let badge = UIView()
+        badge.backgroundColor = RPTheme.subtleFill
+        badge.layer.cornerRadius = 11
+        badge.layer.cornerCurve = .continuous
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        badge.addSubview(icon)
+        badge.addSubview(spinner)
 
         let title = UILabel()
-        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
         title.textColor = .label
         title.numberOfLines = 0
         title.text = stage.title
@@ -778,40 +863,60 @@ final class SileoInstallerViewController: UIViewController {
         texts.axis = .vertical
         texts.spacing = 2
 
-        let row = UIStackView(arrangedSubviews: [icon, texts])
+        let row = UIStackView(arrangedSubviews: [badge, texts])
         row.axis = .horizontal
-        row.spacing = 10
+        row.spacing = 12
         row.alignment = .top
+
+        NSLayoutConstraint.activate([
+            badge.widthAnchor.constraint(equalToConstant: 32),
+            badge.heightAnchor.constraint(equalToConstant: 32),
+            icon.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            spinner.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+        ])
 
         statusLabels[stage.rawValue] = status
         iconViews[stage.rawValue] = icon
+        spinners[stage.rawValue] = spinner
         return row
     }
 
     private func setStep(_ stage: SileoInstallStage, state: StepState, detail: String? = nil) {
         guard let status = statusLabels[stage.rawValue], let icon = iconViews[stage.rawValue] else { return }
+        let spinner = spinners[stage.rawValue]
         switch state {
         case .idle:
+            spinner?.stopAnimating()
+            icon.isHidden = false
             icon.image = UIImage(systemName: "circle")
             icon.tintColor = .tertiaryLabel
             status.textColor = .secondaryLabel
             status.text = detail ?? "ожидание"
         case .running:
-            icon.image = UIImage(systemName: "circle.dotted")
-            icon.tintColor = .systemBlue
-            status.textColor = .systemBlue
+            icon.isHidden = true
+            spinner?.startAnimating()
+            status.textColor = RPTheme.accent
             status.text = detail ?? "выполняется…"
         case .done:
+            spinner?.stopAnimating()
+            icon.isHidden = false
             icon.image = UIImage(systemName: "checkmark.circle.fill")
-            icon.tintColor = .systemGreen
+            icon.tintColor = RPTheme.success
             status.textColor = .secondaryLabel
             status.text = detail ?? "готово"
         case .failed:
+            spinner?.stopAnimating()
+            icon.isHidden = false
             icon.image = UIImage(systemName: "xmark.octagon.fill")
-            icon.tintColor = .systemRed
-            status.textColor = .systemRed
+            icon.tintColor = RPTheme.danger
+            status.textColor = RPTheme.danger
             status.text = detail ?? "ошибка"
         }
+        UIView.transition(with: status, duration: 0.2,
+                          options: [.transitionCrossDissolve, .allowUserInteraction],
+                          animations: nil)
     }
 
     private func refreshKernelStep() {
@@ -1090,6 +1195,9 @@ final class SileoInstallerViewController: UIViewController {
                 } else {
                     let bundlePath = "\(SileoInstaller.installRoot)/Applications/Sileo.app"
                     var warning: String?
+                    for line in SileoLauncher.prepareBundleForLaunch(atBundlePath: bundlePath) {
+                        DiagnosticsManager.shared.log("[Installer] \(line)")
+                    }
                     let signature = SileoLauncher.verifySignature(atBundlePath: bundlePath)
                     DiagnosticsManager.shared.log("[Installer] Подпись Mach-O Sileo.app: \(signature.message)")
                     if !signature.ok {
@@ -1129,15 +1237,29 @@ final class SileoInstallerViewController: UIViewController {
     }
 
     private func startRespring(warning: String? = nil) {
-        setStep(.respring, state: .running, detail: "перезапуск SpringBoard…")
-        if let error = RespringHelper.respring() {
-            setStep(.respring, state: .failed, detail: error)
-            DiagnosticsManager.shared.log("[Installer] Респринг не выполнен: \(error)")
-            finish(success: false, note: "Sileo установлен, но респринг не удался — причина в шаге выше.")
-        } else {
-            setStep(.respring, state: .done, detail: "запрос респринга отправлен")
-            DiagnosticsManager.shared.log("[Installer] Запрос респринга SpringBoard отправлен (SBSRelaunchAction / FBSSystemService).")
-            finish(success: true, note: warning)
+        // Перед респрингом обязательно восстанавливаем очередь сокета-носителя:
+        // SpringBoard/FrontBoard может завершить приложение во время респринга,
+        // а закрытие carrier-сокета без krw_deinit паникует в sbflush.
+        setStep(.respring, state: .running, detail: "остановка Terminus перед респрингом…")
+        jailbreakManager.stopKernelAccess { [weak self] success in
+            guard let self = self else { return }
+            guard success else {
+                let reason = self.jailbreakManager.lastErrorMessage ?? "ошибка krw_deinit"
+                self.setStep(.respring, state: .failed, detail: reason)
+                DiagnosticsManager.shared.log("[Installer] Респринг отменён: Terminus не остановлен (\(reason)).")
+                self.finish(success: false, note: "Sileo установлен, но Terminus не остановлен перед респрингом: \(reason). Нажмите Stop и затем «Респринг SpringBoard».")
+                return
+            }
+            self.setStep(.respring, state: .running, detail: "перезапуск SpringBoard…")
+            if let error = RespringHelper.respring() {
+                self.setStep(.respring, state: .failed, detail: error)
+                DiagnosticsManager.shared.log("[Installer] Респринг не выполнен: \(error)")
+                self.finish(success: false, note: "Sileo установлен, но респринг не удался — причина в шаге выше.")
+            } else {
+                self.setStep(.respring, state: .done, detail: "запрос респринга отправлен")
+                DiagnosticsManager.shared.log("[Installer] Запрос респринга SpringBoard отправлен (SBSRelaunchAction / FBSSystemService).")
+                self.finish(success: true, note: warning)
+            }
         }
     }
 
@@ -1307,6 +1429,46 @@ enum RespringHelper {
         return "openApplicationWithBundleID: вернул NO (LaunchServices не смог запустить \(bundleIdentifier))"
     }
 
+    /// Путь контейнера данных приложения через MobileContainerManager (как в uicache).
+    /// Без контейнера LaunchServices/SpringBoard может отказаться запускать бандл.
+    private static func ensureAppContainerPath(bundleIdentifier: String) -> String? {
+        let framework = "/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager"
+        if NSClassFromString("MCMAppDataContainer") == nil {
+            _ = dlopen(framework, RTLD_NOW)
+        }
+        guard let containerClass = NSClassFromString("MCMAppDataContainer") else { return nil }
+        let selector = NSSelectorFromString("containerWithIdentifier:createIfNecessary:existed:error:")
+        guard let method = class_getClassMethod(containerClass, selector) else { return nil }
+        typealias ContainerFn = @convention(c) (AnyObject, Selector, NSString, Bool,
+            UnsafeMutablePointer<ObjCBool>?, UnsafeMutablePointer<NSError?>?) -> Unmanaged<AnyObject>?
+        let fn = unsafeBitCast(method_getImplementation(method), to: ContainerFn.self)
+        guard let containerBox = fn(containerClass, selector, bundleIdentifier as NSString, true, nil, nil) else {
+            return nil
+        }
+        let container = containerBox.takeUnretainedValue()
+        let urlSelector = NSSelectorFromString("url")
+        guard let urlMethod = class_getInstanceMethod(object_getClass(container), urlSelector) else { return nil }
+        typealias UrlFn = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
+        let urlFn = unsafeBitCast(method_getImplementation(urlMethod), to: UrlFn.self)
+        guard let urlBox = urlFn(container, urlSelector),
+              let url = urlBox.takeUnretainedValue() as? NSURL else { return nil }
+        return url.path
+    }
+
+    private static func registerSelectorsList(_ workspaceClass: AnyClass) -> String {
+        var names: [String] = []
+        var count: UInt32 = 0
+        guard let methods = class_copyMethodList(workspaceClass, &count) else { return "" }
+        defer { free(methods) }
+        for index in 0..<Int(count) {
+            let name = NSStringFromSelector(method_getName(methods[index]))
+            if name.lowercased().contains("register") || name.lowercased().contains("install") {
+                names.append(name)
+            }
+        }
+        return names.sorted().prefix(24).joined(separator: ", ")
+    }
+
     private static func registerAppOnce(atBundlePath bundlePath: String) -> String? {
         let (maybeClass, loadError) = loadWorkspaceClass()
         guard let workspaceClass = maybeClass else {
@@ -1314,6 +1476,9 @@ enum RespringHelper {
         }
         guard let bundle = Bundle(path: bundlePath) else {
             return "Бандл не читается: \(bundlePath)"
+        }
+        guard let bundleID = bundle.bundleIdentifier, !bundleID.isEmpty else {
+            return "В Info.plist нет CFBundleIdentifier"
         }
         let sharedSelector = NSSelectorFromString("defaultWorkspace")
         guard let sharedMethod = class_getClassMethod(workspaceClass, sharedSelector) else {
@@ -1325,21 +1490,133 @@ enum RespringHelper {
             return "LSApplicationWorkspace.defaultWorkspace вернул nil"
         }
         let workspace = workspaceBox.takeUnretainedValue()
-        let registerSelector = NSSelectorFromString("registerApplicationBundle:")
-        guard let registerMethod = class_getInstanceMethod(workspaceClass, registerSelector) else {
-            return "Нет селектора registerApplicationBundle:"
+
+        // Словарь регистрации в формате uicache (iOS 11+).
+        let info = (NSDictionary(contentsOfFile: bundlePath + "/Info.plist") as? [String: Any]) ?? [:]
+        let containerPath = ensureAppContainerPath(bundleIdentifier: bundleID)
+        var dictionary: [String: Any] = [
+            "ApplicationType": "System",
+            "BundleNameIsLocalized": NSNumber(value: true),
+            "CFBundleIdentifier": bundleID,
+            "CompatibilityState": NSNumber(value: 0),
+            "IsDeletable": NSNumber(value: false),
+            "Path": bundlePath,
+            "_LSBundlePlugins": [String: Any](),
+        ]
+        if let containerPath = containerPath { dictionary["Container"] = containerPath }
+        if let version = info["CFBundleShortVersionString"] as? String {
+            dictionary["CFBundleShortVersionString"] = version
         }
-        typealias RegisterFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
-        let registerFn = unsafeBitCast(method_getImplementation(registerMethod), to: RegisterFn.self)
-        guard registerFn(workspace, registerSelector, bundle) else {
-            return "registerApplicationBundle: вернул NO"
+        if let build = info["CFBundleVersion"] as? String {
+            dictionary["CFBundleVersion"] = build
         }
+
+        var reasons: [String] = []
+        var registered = false
+
+        // 0. iOS 27: registerApplicationDictionary: deprecated; новый путь —
+        // registerContainerizedApplicationWithInfoDictionaries:operationUUID:requestContext:saveObserver:registrationError:.
+        let modernSelector = NSSelectorFromString("registerContainerizedApplicationWithInfoDictionaries:operationUUID:requestContext:saveObserver:registrationError:")
+        if let method = class_getInstanceMethod(workspaceClass, modernSelector) {
+            typealias ModernFn = @convention(c) (AnyObject, Selector, NSArray, NSUUID,
+                AnyObject?, AnyObject?, UnsafeMutablePointer<NSError?>?) -> Unmanaged<AnyObject>?
+            let fn = unsafeBitCast(method_getImplementation(method), to: ModernFn.self)
+            var registrationError: NSError?
+            let result: AnyObject? = withUnsafeMutablePointer(to: &registrationError) { pointer in
+                fn(workspace, modernSelector, [dictionary] as NSArray, UUID() as NSUUID,
+                   nil, nil, pointer)?.takeUnretainedValue()
+            }
+            if result != nil {
+                registered = true
+            } else {
+                let detail = registrationError?.localizedDescription ?? "nil"
+                reasons.append("registerContainerizedApplication... вернул nil (\(detail))")
+            }
+        } else {
+            reasons.append("нет registerContainerizedApplicationWithInfoDictionaries:...")
+        }
+
+        // 1. registerApplicationDictionary: (основной путь uicache до iOS 27).
+        let dictionarySelector = NSSelectorFromString("registerApplicationDictionary:")
+        if !registered, let method = class_getInstanceMethod(workspaceClass, dictionarySelector) {
+            typealias DictFn = @convention(c) (AnyObject, Selector, NSDictionary) -> Bool
+            let fn = unsafeBitCast(method_getImplementation(method), to: DictFn.self)
+            if fn(workspace, dictionarySelector, dictionary as NSDictionary) {
+                registered = true
+            } else {
+                reasons.append("registerApplicationDictionary: вернул NO")
+            }
+        } else if !registered {
+            reasons.append("нет registerApplicationDictionary:")
+        }
+
+        // 2. registerBundleWithInfo:options:type:progress: (новый путь iOS 17+).
+        if !registered {
+            let bundleInfoSelector = NSSelectorFromString("registerBundleWithInfo:options:type:progress:")
+            if let method = class_getInstanceMethod(workspaceClass, bundleInfoSelector) {
+                typealias InfoFn = @convention(c) (AnyObject, Selector, NSDictionary, NSDictionary, UInt64, AnyObject?) -> Bool
+                let fn = unsafeBitCast(method_getImplementation(method), to: InfoFn.self)
+                if fn(workspace, bundleInfoSelector, dictionary as NSDictionary, [:], 0, nil) {
+                    registered = true
+                } else {
+                    reasons.append("registerBundleWithInfo:options:type:progress: вернул NO")
+                }
+            } else {
+                reasons.append("нет registerBundleWithInfo:options:type:progress:")
+            }
+        }
+
+        // 3. registerApplication: с NSURL на бандл.
+        if !registered {
+            let urlSelector = NSSelectorFromString("registerApplication:")
+            if let method = class_getInstanceMethod(workspaceClass, urlSelector) {
+                typealias UrlFn = @convention(c) (AnyObject, Selector, NSURL) -> Bool
+                let fn = unsafeBitCast(method_getImplementation(method), to: UrlFn.self)
+                let bundleURL = NSURL(fileURLWithPath: bundlePath, isDirectory: true)
+                if fn(workspace, urlSelector, bundleURL) {
+                    registered = true
+                } else {
+                    reasons.append("registerApplication: вернул NO")
+                }
+            } else {
+                reasons.append("нет registerApplication:")
+            }
+        }
+
+        // 4. Старый registerApplicationBundle: (на случай других версий iOS).
+        if !registered {
+            let registerSelector = NSSelectorFromString("registerApplicationBundle:")
+            if let registerMethod = class_getInstanceMethod(workspaceClass, registerSelector) {
+                typealias RegisterFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+                let registerFn = unsafeBitCast(method_getImplementation(registerMethod), to: RegisterFn.self)
+                if registerFn(workspace, registerSelector, bundle) {
+                    registered = true
+                } else {
+                    reasons.append("registerApplicationBundle: вернул NO")
+                }
+            } else {
+                reasons.append("нет registerApplicationBundle:")
+            }
+        }
+
+        guard registered else {
+            let available = registerSelectorsList(workspaceClass)
+            return reasons.joined(separator: "; ") + (available.isEmpty ? "" : " [есть: \(available)]")
+        }
+
         // Сброс кэша иконок LaunchServices, если селектор присутствует в этой версии iOS.
-        let invalidateSelector = NSSelectorFromString("invalidateIconCache")
+        let invalidateSelector = NSSelectorFromString("invalidateIconCache:")
         if let invalidateMethod = class_getInstanceMethod(workspaceClass, invalidateSelector) {
-            typealias VoidFn = @convention(c) (AnyObject, Selector) -> Void
-            let invalidateFn = unsafeBitCast(method_getImplementation(invalidateMethod), to: VoidFn.self)
-            invalidateFn(workspace, invalidateSelector)
+            typealias InvalFn = @convention(c) (AnyObject, Selector, NSString) -> Bool
+            let invalidateFn = unsafeBitCast(method_getImplementation(invalidateMethod), to: InvalFn.self)
+            _ = invalidateFn(workspace, invalidateSelector, bundleID as NSString)
+        } else {
+            let oldInvalidateSelector = NSSelectorFromString("invalidateIconCache")
+            if let invalidateMethod = class_getInstanceMethod(workspaceClass, oldInvalidateSelector) {
+                typealias VoidFn = @convention(c) (AnyObject, Selector) -> Void
+                let invalidateFn = unsafeBitCast(method_getImplementation(invalidateMethod), to: VoidFn.self)
+                invalidateFn(workspace, oldInvalidateSelector)
+            }
         }
         return nil
     }
@@ -1437,7 +1714,7 @@ final class PackageManagerViewController: UIViewController, UIDocumentPickerDele
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Пакеты"
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = RPTheme.background
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Закрыть", style: .plain,
                                                             target: self, action: #selector(closeTapped))
         setupLayout()
@@ -1454,22 +1731,8 @@ final class PackageManagerViewController: UIViewController, UIDocumentPickerDele
 
     private func makeManagerButton(title: String, symbol: String, tint: UIColor,
                                    prominent: Bool, action: Selector) -> UIButton {
-        var config: UIButton.Configuration = prominent ? .prominentGlass() : .glass()
-        config.title = title
-        config.image = UIImage(systemName: symbol)
-        config.imagePadding = 10
-        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var outgoing = incoming
-            outgoing.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
-            return outgoing
-        }
-        let button = UIButton(type: .system)
-        button.configuration = config
-        button.tintColor = tint
-        button.addTarget(self, action: action, for: .touchUpInside)
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
-        return button
+        return RPUI.makeButton(title: title, symbol: symbol, tint: tint,
+                               prominent: prominent, target: self, action: action)
     }
 
     private func installCardContent(_ view: UIView, into card: GlassCardView) {
@@ -1477,8 +1740,8 @@ final class PackageManagerViewController: UIViewController, UIDocumentPickerDele
         card.contentView.addSubview(view)
         NSLayoutConstraint.activate([
             view.topAnchor.constraint(equalTo: card.contentView.topAnchor, constant: 16),
-            view.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor, constant: 18),
-            view.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor, constant: -18),
+            view.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor, constant: 16),
+            view.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor, constant: -16),
             view.bottomAnchor.constraint(equalTo: card.contentView.bottomAnchor, constant: -16),
         ])
     }
@@ -1486,6 +1749,7 @@ final class PackageManagerViewController: UIViewController, UIDocumentPickerDele
     private func setupLayout() {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.alwaysBounceVertical = true
+        scrollView.showsVerticalScrollIndicator = false
         view.addSubview(scrollView)
         scrollView.addSubview(stackView)
 
@@ -1495,47 +1759,46 @@ final class PackageManagerViewController: UIViewController, UIDocumentPickerDele
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
-            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
-            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
-            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
-            stackView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
+            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
+            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: RPTheme.pageInset),
+            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -RPTheme.pageInset),
+            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28),
+            stackView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -RPTheme.pageInset * 2),
         ])
 
+        let badge = RPIconBadge(symbol: "shippingbox.fill", tint: RPTheme.accent, side: 48, pointSize: 20)
         let infoTitle = UILabel()
-        infoTitle.font = .systemFont(ofSize: 20, weight: .bold)
+        infoTitle.font = .systemFont(ofSize: 22, weight: .bold)
         infoTitle.textColor = .label
-        infoTitle.text = "Менеджер .deb"
+        infoTitle.text = "Менеджер пакетов"
+
+        let titleStack = UIStackView(arrangedSubviews: [infoTitle])
+        titleStack.axis = .vertical
+        let headerRow = UIStackView(arrangedSubviews: [badge, titleStack])
+        headerRow.axis = .horizontal
+        headerRow.spacing = 12
+        headerRow.alignment = .center
 
         let infoText = UILabel()
         infoText.font = .systemFont(ofSize: 12, weight: .regular)
         infoText.textColor = .secondaryLabel
         infoText.numberOfLines = 0
-        infoText.text = "Импорт .deb из Files, разбор control (Package, Version, Architecture, Depends), разрешение зависимостей и распаковка движком SileoInstaller в корень Procursus bootstrap (/var/jb или Documents/jbroot). Успех показывается только после реальной записи файлов."
+        infoText.text = "Импорт .deb из Files, проверка control и зависимостей, распаковка в корень Procursus bootstrap. Успех показывается только после реальной записи файлов."
 
-        let infoStack = UIStackView(arrangedSubviews: [infoTitle, infoText, bootstrapLabel])
-        infoStack.axis = .vertical
-        infoStack.spacing = 6
+        let infoStack = RPUI.cardBodyStack([headerRow, infoText, bootstrapLabel], spacing: 10)
         installCardContent(infoStack, into: infoCard)
 
-        let selectedHeader = UILabel()
-        selectedHeader.font = .systemFont(ofSize: 11, weight: .semibold)
-        selectedHeader.textColor = .secondaryLabel
-        selectedHeader.text = "ВЫБРАННЫЙ ПАКЕТ"
-
-        let selectedStack = UIStackView(arrangedSubviews: [selectedHeader, selectedTitleLabel, selectedDetailsLabel])
-        selectedStack.axis = .vertical
-        selectedStack.spacing = 6
+        let selectedStack = RPUI.cardBodyStack([
+            RPUI.sectionHeader("Выбранный пакет"),
+            selectedTitleLabel,
+            selectedDetailsLabel,
+        ], spacing: 8)
         installCardContent(selectedStack, into: selectedCard)
 
-        let installedHeader = UILabel()
-        installedHeader.font = .systemFont(ofSize: 11, weight: .semibold)
-        installedHeader.textColor = .secondaryLabel
-        installedHeader.text = "УСТАНОВЛЕННЫЕ ПАКЕТЫ"
-
-        let installedContent = UIStackView(arrangedSubviews: [installedHeader, installedStack])
-        installedContent.axis = .vertical
-        installedContent.spacing = 10
+        let installedContent = RPUI.cardBodyStack([
+            RPUI.sectionHeader("Установленные пакеты"),
+            installedStack,
+        ], spacing: 12)
         installCardContent(installedContent, into: installedCard)
 
         stackView.addArrangedSubview(infoCard)
@@ -1736,16 +1999,26 @@ final class PackageManagerViewController: UIViewController, UIDocumentPickerDele
         details.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         details.textColor = .secondaryLabel
         details.numberOfLines = 0
-        details.text = "\(record.architecture) · \(record.files.count) файлов · \(record.rootPath)"
+        details.text = "\(record.architecture) · \(record.files.count) файлов\n\(record.rootPath)"
 
         let texts = UIStackView(arrangedSubviews: [title, details])
         texts.axis = .vertical
-        texts.spacing = 2
+        texts.spacing = 3
 
         let removeButton = UIButton(type: .system)
-        removeButton.setTitle("Удалить", for: .normal)
-        removeButton.setTitleColor(.systemRed, for: .normal)
-        removeButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        var config: UIButton.Configuration = .glass()
+        config.title = "Удалить"
+        config.image = UIImage(systemName: "trash")
+        config.imagePadding = 4
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+            return outgoing
+        }
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        removeButton.configuration = config
+        removeButton.tintColor = RPTheme.danger
         removeButton.addAction(UIAction { [weak self] _ in
             self?.confirmRemove(record)
         }, for: .touchUpInside)
@@ -1754,7 +2027,22 @@ final class PackageManagerViewController: UIViewController, UIDocumentPickerDele
         row.axis = .horizontal
         row.spacing = 10
         row.alignment = .center
-        return row
+
+        let box = UIView()
+        box.backgroundColor = RPTheme.elevated
+        box.layer.cornerRadius = RPTheme.innerRadius
+        box.layer.cornerCurve = .continuous
+        box.layer.borderWidth = 1
+        box.layer.borderColor = RPTheme.stroke.cgColor
+        row.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: box.topAnchor, constant: 12),
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+            row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -12),
+        ])
+        return box
     }
 }
 
@@ -1773,6 +2061,96 @@ enum SileoLauncher {
     /// Проверяет подпись Mach-O главного исполняемого файла Sileo.app через TrustManager.
     static func verifySignature(atBundlePath bundlePath: String = SileoLauncher.bundlePath) -> (ok: Bool, message: String) {
         return TrustManager.verifyBundleExecutable(atBundlePath: bundlePath)
+    }
+
+    /// У ad-hoc подписи без CMS должен быть выставлен флаг CS_ADHOC (0x2) в
+    /// CodeDirectory; у Sileo 2.5.1 его нет, и AMFI/iOS 27 считает такую
+    /// подпись невалидной ещё до проверки trust cache.
+    static func ensureAdHocFlag(atBinary path: String) -> (ok: Bool, message: String) {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            return (false, "исполняемый файл не читается: \(path)")
+        }
+        guard data.count >= 32 else { return (false, "файл слишком мал для Mach-O") }
+        func be32(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            return data.withUnsafeBytes { raw in
+                raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian
+            }
+        }
+        func le32(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            return data.withUnsafeBytes { raw in
+                raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian
+            }
+        }
+        guard le32(0) == 0xFEEDFACF else { return (false, "не Mach-O 64-бит") }
+        guard let ncmds = le32(16), let sizeofcmds = le32(20),
+              ncmds > 0, ncmds < 8192, sizeofcmds > 0, 32 + Int(sizeofcmds) <= data.count else {
+            return (false, "заголовок Mach-O повреждён")
+        }
+        var codeSignatureOffset: Int?
+        var codeSignatureSize: Int?
+        var offset = 32
+        for _ in 0..<Int(ncmds) {
+            guard let cmd = le32(offset), let cmdsize = le32(offset + 4), cmdsize >= 8 else { break }
+            if cmd == 0x1D {
+                guard let dataoff = le32(offset + 8), let datasize = le32(offset + 12) else { break }
+                codeSignatureOffset = Int(dataoff)
+                codeSignatureSize = Int(datasize)
+                break
+            }
+            offset += Int(cmdsize)
+        }
+        guard let signatureOffset = codeSignatureOffset, let signatureSize = codeSignatureSize,
+              signatureSize >= 12, signatureOffset + signatureSize <= data.count else {
+            return (false, "нет LC_CODE_SIGNATURE")
+        }
+        guard be32(signatureOffset) == 0xFADE0CC0,
+              let blobCount = be32(signatureOffset + 8) else {
+            return (false, "SuperBlob подписи не распознан")
+        }
+        for index in 0..<Int(blobCount) {
+            let entry = signatureOffset + 12 + index * 8
+            guard let blobType = be32(entry), let blobOffset = be32(entry + 4) else { break }
+            guard blobType == 0 else { continue }
+            let blobStart = signatureOffset + Int(blobOffset)
+            guard be32(blobStart) == 0xFADE0C02, let flags = be32(blobStart + 12) else {
+                return (false, "CodeDirectory не распознан")
+            }
+            if flags & 0x2 != 0 {
+                return (true, "CS_ADHOC уже выставлен")
+            }
+            let newFlags = flags | 0x2
+            var encoded = newFlags.bigEndian
+            var bytes = data
+            withUnsafeBytes(of: &encoded) { raw in
+                bytes.replaceSubrange((blobStart + 12)..<(blobStart + 16), with: raw)
+            }
+            do {
+                try bytes.write(to: URL(fileURLWithPath: path), options: .atomic)
+                return (true, "в CodeDirectory добавлен флаг CS_ADHOC")
+            } catch {
+                return (false, "не удалось записать \(path): \(error.localizedDescription)")
+            }
+        }
+        return (false, "в подписи нет CodeDirectory (возможно, CMS-подпись не нужна)")
+    }
+
+    /// Подготовка бандла к запуску на стоковом iOS 27: выставить CS_ADHOC
+    /// у главного бинарника и его dylib из /var/jb, если они ad-hoc.
+    static func prepareBundleForLaunch(atBundlePath bundlePath: String) -> [String] {
+        var messages: [String] = []
+        if let executable = executablePath(atBundlePath: bundlePath) {
+            let fix = ensureAdHocFlag(atBinary: executable)
+            messages.append("CS_ADHOC: \(fix.message)")
+            for dep in dependentDylibPaths(atBinary: executable) where dep.hasPrefix("/var/jb/") {
+                let mapped = SileoInstaller.installRoot + "/" + String(dep.dropFirst("/var/jb/".count))
+                if FileManager.default.fileExists(atPath: mapped) {
+                    _ = ensureAdHocFlag(atBinary: mapped)
+                }
+            }
+        }
+        return messages
     }
 
     /// Путь главного исполняемого файла Sileo.app (CFBundleExecutable из Info.plist).
@@ -1850,45 +2228,38 @@ enum SileoLauncher {
         }
         KernelActivityGate.shared.begin()
         defer { KernelActivityGate.shared.end() }
-        let mainReport = KernelTrustCache.add(binaries: [(name: "Sileo", path: executable)])
-        for line in mainReport.details {
-            DiagnosticsManager.shared.log("[TrustCache] \(line)")
-        }
-        guard mainReport.success else {
-            let message = "trust cache не обновлён: \(mainReport.error ?? "неизвестная ошибка")"
-            DiagnosticsManager.shared.log("[TrustCache] \(message)")
-            return (false, message)
-        }
-        var message = mainReport.added.isEmpty
-            ? "cdhash Sileo уже был в trust cache ядра"
-            : "cdhash Sileo добавлен в trust cache ядра"
-        // Зависимости Sileo из /var/jb/usr/lib тоже проверяются AMFI: без их
-        // cdhash в trust cache dyld/AMFI остановят запуск. Каждую добавляем
-        // отдельно, чтобы сбой одной не отменял уже добавленный Sileo.
-        let fm = FileManager.default
+        // Собираем Sileo и все его rootless-dylib в один вызов: поиск и чтение
+        // таблицы trust cache выполняются один раз, а не для каждой зависимости
+        // (иначе шаг установки зависал на десятки секунд).
+        var binaries: [(name: String, path: String)] = [(name: "Sileo", path: executable)]
         var depFailures: [String] = []
-        var depAdded = 0
+        let fm = FileManager.default
         for dep in dependentDylibPaths(atBinary: executable) {
             guard dep.hasPrefix("/var/jb/") else { continue }
             let mapped = SileoInstaller.installRoot + "/" + String(dep.dropFirst("/var/jb/".count))
             guard fm.fileExists(atPath: mapped) else { continue }
             let inspected = BinaryCodeSignature.inspect(binaryAt: mapped)
-            guard inspected.info != nil else {
-                depFailures.append("\(dep): \(inspected.error ?? "нет подписи")")
-                continue
-            }
-            let report = KernelTrustCache.add(binaries: [(name: dep, path: mapped)])
-            for line in report.details {
-                DiagnosticsManager.shared.log("[TrustCache] dep \(line)")
-            }
-            if report.success {
-                if !report.added.isEmpty { depAdded += 1 }
+            if inspected.info != nil {
+                binaries.append((name: dep, path: mapped))
             } else {
-                depFailures.append("\(dep): \(report.error ?? "ошибка")")
+                depFailures.append("\(dep): \(inspected.error ?? "нет подписи")")
             }
         }
-        if depAdded > 0 {
-            message += ", зависимостей добавлено: \(depAdded)"
+        let report = KernelTrustCache.add(binaries: binaries)
+        for line in report.details {
+            DiagnosticsManager.shared.log("[TrustCache] \(line)")
+        }
+        guard report.success else {
+            let message = "trust cache не обновлён: \(report.error ?? "неизвестная ошибка")"
+            DiagnosticsManager.shared.log("[TrustCache] \(message)")
+            return (false, message)
+        }
+        let addedDeps = max(0, report.added.count - (report.added.contains("Sileo") ? 1 : 0))
+        var message = report.added.contains("Sileo")
+            ? "cdhash Sileo добавлен в trust cache ядра"
+            : "cdhash Sileo уже был в trust cache ядра"
+        if addedDeps > 0 {
+            message += ", зависимостей добавлено: \(addedDeps)"
         }
         if !depFailures.isEmpty {
             message += "; не добавлены зависимости: \(depFailures.joined(separator: "; "))"
@@ -1913,6 +2284,9 @@ enum SileoLauncher {
             completion(false, "Sileo.app не найден в /var/jb/Applications. Сначала установите Sileo кнопкой «Установить Sileo».")
             return
         }
+        for line in prepareBundleForLaunch(atBundlePath: bundlePath) {
+            DiagnosticsManager.shared.log("[Sileo] \(line)")
+        }
         let signature = verifySignature(atBundlePath: bundlePath)
         DiagnosticsManager.shared.log("[Sileo] Подпись Mach-O: \(signature.message)")
         guard signature.ok else {
@@ -1936,13 +2310,33 @@ enum SileoLauncher {
                     return
                 }
                 DiagnosticsManager.shared.log("[Sileo] Sileo.app (\(bundleID)) зарегистрирован в LaunchServices.")
-                if let openError = RespringHelper.openApp(bundleIdentifier: bundleID) {
-                    let extra = trustWarning.map { " \($0)." } ?? ""
-                    completion(false, "Sileo зарегистрирован, но LaunchServices не смог его открыть: \(openError).\(extra)")
-                    return
+                // Перед передачей фокуса Sileo останавливаем Terminus и
+                // восстанавливаем очередь сокета-носителя: приложение уйдёт в
+                // фон/может быть завершено системой, а активный carrier при
+                // закрытии fd паникует ядро в sbflush.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let stopStatus = RPJKrwDeinit()
+                    let stopFailed = stopStatus != 0
+                    let stopDetail = stopFailed ? RPJKrwLastError() : ""
+                    if stopFailed {
+                        DiagnosticsManager.shared.log("[Sileo] krw_deinit перед запуском Sileo: код \(stopStatus), \(stopDetail)")
+                    } else {
+                        DiagnosticsManager.shared.log("[Sileo] Terminus остановлен перед запуском Sileo.")
+                    }
+                    DispatchQueue.main.async {
+                        guard !stopFailed else {
+                            completion(false, "Sileo зарегистрирован, но Terminus не остановлен перед запуском (код \(stopStatus)): \(stopDetail). Нажмите Stop и повторите, чтобы не получить панику ядра.")
+                            return
+                        }
+                        if let openError = RespringHelper.openApp(bundleIdentifier: bundleID) {
+                            let extra = trustWarning.map { " \($0)." } ?? ""
+                            completion(false, "Sileo зарегистрирован, но LaunchServices не смог его открыть: \(openError).\(extra)")
+                            return
+                        }
+                        let extra = trustWarning.map { " Внимание: \($0)." } ?? ""
+                        completion(true, "Запрос запуска Sileo (\(bundleID)) отправлен.\(extra)")
+                    }
                 }
-                let extra = trustWarning.map { " Внимание: \($0)." } ?? ""
-                completion(true, "Запрос запуска Sileo (\(bundleID)) отправлен.\(extra)")
             }
         }
     }

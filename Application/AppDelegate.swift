@@ -94,17 +94,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             }
         }
 
-        // Всё в фоне: krw_init/krw_deinit держат глобальный мьютекс Terminus, и
-        // синхронный вызов krw_is_ready() на главном потоке (особенно в фоне,
+        // Всё в фоне: Terminus держит глобальный мьютекс на всё время операции,
+        // и синхронный вызов krw_is_ready() на главном потоке (особенно в фоне,
         // где watchdog короткий) убивал приложение посреди инициализации.
+        // krw_deinit вызываем всегда, без проверки isKernelReady: сессия может
+        // быть уже не «ready» (ошибка/rollback), но её сокет-носитель ещё
+        // удерживает изменённую очередь ядра, и закрытие fd без restore даёт
+        // панику sbflush.
         DispatchQueue.global(qos: .userInitiated).async {
-            while KernelActivityGate.shared.isActive {
-                usleep(100_000)
-            }
-            guard manager.isKernelAccessActive || manager.isBusy else {
-                endTask()
-                return
-            }
             DiagnosticsManager.shared.log("Сцена переходит в фон: запускаю krw_deinit для безопасности ядра.")
             manager.stopKernelAccess { _ in
                 endTask()
@@ -115,10 +112,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// Очистка ядра при завершении процесса: ожидание с таймаутом 4 с на фоновой очереди.
     func performTerminateKernelCleanup() {
         guard let manager = jailbreakManager else { return }
-        guard manager.isKernelAccessActive || manager.isBusy else { return }
 
         // Главный поток ждёт DispatchGroup с таймаутом 4с; коллбек поэтому
         // обязан выполняться на фоновой очереди, иначе будет deadlock до таймаута.
+        // Как и в performBackgroundKernelCleanup, не пропускаем очистку по
+        // isKernelReady: частично восстановленная сессия тоже требует krw_deinit.
         let group = DispatchGroup()
         group.enter()
         manager.backend.shutdownKernelAccess(

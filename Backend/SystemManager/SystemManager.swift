@@ -498,6 +498,37 @@ enum KernelTrustCache {
     private static let cdhashLength = 20
     private static let entrySize = 24
 
+    /// Общий бюджет поиска trust cache: старый скан читал через socket carrier
+    /// десятки мегабайт (8 байт на recv), из-за чего установка зависала на шаге
+    /// «cdhash Sileo в trust cache ядра…» и приложение убивалось watchdog'ом.
+    private static var discoveryDeadline: CFAbsoluteTime = 0
+
+    private static func discoveryExpired() -> Bool {
+        return discoveryDeadline > 0 && CFAbsoluteTimeGetCurrent() >= discoveryDeadline
+    }
+
+    private struct MappedRange {
+        let min: UInt64
+        let max: UInt64
+    }
+
+    /// Диапазоны сегментов статического образа ядра и всех кекстов kernelcache.
+    /// Читать через Terminus можно только заведомо смэппленные адреса: окно
+    /// copy_validate_kernel_addr огромно, и чтение «похожего на указатель»
+    /// значения из незанятой дыры KVA даёт bus error/панику (LLC SLVERR, @peh.c).
+    private static var mappedRanges: [MappedRange] = []
+
+    /// Сегменты, которые остаются смэппленными после запуска ядра. XNU
+    /// (arm_vm_prot_finalize, XNU_MONITOR) очищает PTEs у __BOOTDATA,
+    /// __KLDDATA, __KLD, __PRELINK_INFO и __LINKEDIT: чтение адреса из такого
+    /// сегмента через copyout паникует «Unexpected fault in kernel physical
+    /// aperture» вместо возврата ошибки.
+    private static let residentSegmentNames: Set<String> = [
+        "__TEXT", "__PRELINK_TEXT", "__DATA_CONST", "__DATA",
+        "__DATA_SPTM", "__TEXT_EXEC", "__TEXT_BOOT_EXEC",
+        "__LAST", "__LASTDATA_CONST",
+    ]
+
     /// Проверяет статус доверия бинарников без записи в ядро.
     static func checkTrust(binaries: [(name: String, path: String)]) -> TrustReport {
         return perform(binaries: binaries, write: false)
@@ -580,7 +611,8 @@ enum KernelTrustCache {
         let tableStart = header.address + UInt64(headerSize)
         let usedEnd = tableStart + UInt64(header.numEntries) * UInt64(header.entrySize)
         let needed = missing.count * header.entrySize
-        guard let slack = readBytes(usedEnd, needed), slack.allSatisfy({ $0 == 0 }) else {
+        guard isMappedKernelAddress(usedEnd, length: needed),
+              let slack = readBytes(usedEnd, needed), slack.allSatisfy({ $0 == 0 }) else {
             return TrustReport(success: false, added: [], alreadyPresent: present,
                                error: "в trust cache ядра нет свободного места под новые cdhash (хвост таблицы не нулевой)",
                                details: details)
@@ -656,18 +688,25 @@ enum KernelTrustCache {
 
     private static func discoverTrustCache(details: inout [String]) -> Header? {
         guard RPJKrwIsReady() else { return nil }
+        discoveryDeadline = CFAbsoluteTimeGetCurrent() + 4.0
+        defer { discoveryDeadline = 0 }
         let base = RPJKrwKernelBase()
         let slide = RPJKrwKernelSlide()
         guard base != 0 else {
             details.append("адрес ядра неизвестен")
             return nil
         }
-        guard var images = KernelImage.filesetImages(kernelBase: base, slide: slide, details: &details),
-              !images.isEmpty else {
+        guard let allImages = KernelImage.filesetImages(kernelBase: base, slide: slide, details: &details),
+              !allImages.isEmpty else {
             return nil
         }
-        // Сначала образы AMFI (там живёт trust cache), затем остальные (ядро).
-        images.sort { lhs, rhs in
+        let bits: UInt32 = (base >> 40) == 0xffffff ? 39 : 42
+        mappedRanges = buildMappedRanges(from: allImages, bits: bits)
+        let images = allImages.filter { image in
+            let l = image.identifier.lowercased()
+            return l.contains("amfi") || l.contains("mobilefileintegrity") ||
+                l.contains("trust") || l.contains("kernel")
+        }.sorted { lhs, rhs in
             let l = lhs.identifier.lowercased()
             let r = rhs.identifier.lowercased()
             let la = l.contains("amfi") || l.contains("mobilefileintegrity") || l.contains("trustcache")
@@ -675,6 +714,7 @@ enum KernelTrustCache {
             if la != ra { return la }
             return l < r
         }
+        guard !images.isEmpty else { return nil }
         for image in images {
             for candidate in image.trustCacheSymbolCandidates(details: &details) {
                 if let header = resolveCandidate(address: candidate.address, slide: slide) {
@@ -696,18 +736,27 @@ enum KernelTrustCache {
         let runtime = address &+ slide
         if let header = validateHeader(at: runtime) { return header }
         if let header = validateHeader(at: address) { return header }
-        if let raw = readU64(runtime), isKernelPointer(raw) {
+        if isMappedKernelAddress(runtime, length: 8),
+           let raw = readU64(runtime), isKernelPointer(raw) {
             if let header = validateHeader(at: raw) { return header }
         }
-        if let raw = readU64(address), isKernelPointer(raw) {
+        if isMappedKernelAddress(address, length: 8),
+           let raw = readU64(address), isKernelPointer(raw) {
             if let header = validateHeader(at: raw) { return header }
         }
         return nil
     }
 
     private static func validateHeader(at address: UInt64) -> Header? {
-        guard address != 0, isKernelPointer(address) else { return nil }
-        guard let data = readBytes(address, headerSize) else { return nil }
+        guard address != 0, let bits = pointerBits() else { return nil }
+        let canonical = canonicalPointer(address, bits: bits)
+        guard canonical != 0, isMappedKernelAddress(canonical, length: headerSize) else { return nil }
+        // Адреса внутри zone map читать через Terminus socket carrier нельзя:
+        // копирование идёт через copyout → copy_validate_kernel_addr →
+        // zone_element_bounds_check, который паникует на guard-страницах
+        // сабмапов и per-cpu аллокациях (zalloc.c:1258/1272).
+        guard !isZoneMapAddress(canonical) else { return nil }
+        guard let data = readBytes(canonical, headerSize) else { return nil }
         guard let version = le32(data, 0), let count = le32(data, 4) else { return nil }
         guard version == 1 else { return nil }
         guard count >= 1, count <= 500_000 else { return nil }
@@ -715,17 +764,18 @@ enum KernelTrustCache {
         guard uuid.contains(where: { $0 != 0 }) else { return nil }
         guard !uuid.allSatisfy({ $0 == 0xFF }) else { return nil }
         let total = UInt64(headerSize) + UInt64(count) * UInt64(entrySize)
-        guard total <= 16 * 1024 * 1024 else { return nil }
+        guard total <= 16 * 1024 * 1024,
+              isMappedKernelAddress(canonical, length: Int(total)) else { return nil }
         // Выборочная проверка записей: cdhash не нулевой, flags правдоподобны.
         let sampleIndices: [UInt32] = count > 2 ? [0, count / 2, count - 1] : [0]
         for index in sampleIndices {
-            let entryAddr = address + UInt64(headerSize) + UInt64(index) * UInt64(entrySize)
+            let entryAddr = canonical + UInt64(headerSize) + UInt64(index) * UInt64(entrySize)
             guard let entry = readBytes(entryAddr, entrySize) else { return nil }
             let cdhash = [UInt8](entry.prefix(cdhashLength))
             guard cdhash.contains(where: { $0 != 0 }), !cdhash.allSatisfy({ $0 == 0xFF }) else { return nil }
             guard let flags = le32(entry, 20), flags <= 0x00FFFFFF else { return nil }
         }
-        return Header(address: address, version: version, numEntries: count, entrySize: entrySize)
+        return Header(address: canonical, version: version, numEntries: count, entrySize: entrySize)
     }
 
     private static func readExistingCdhashes(_ header: Header, details: inout [String]) -> Set<Data>? {
@@ -797,20 +847,157 @@ enum KernelTrustCache {
         return data.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func isKernelPointer(_ value: UInt64) -> Bool {
+    private static func pointerBits() -> UInt32? {
         let base = RPJKrwKernelBase()
-        guard base != 0 else { return false }
-        let bits: UInt32 = (base >> 40) == 0xffffff ? 39 : 42
+        guard base != 0 else { return nil }
+        return (base >> 40) == 0xffffff ? 39 : 42
+    }
+
+    private static func isKernelPointer(_ value: UInt64) -> Bool {
+        guard let bits = pointerBits() else { return false }
+        return isCopyWindowPointer(value, bits: bits)
+    }
+
+    /// Окно адресов, которые XNU принимает в copy_validate_kernel_addr
+    /// (osfmk/mach/arm/vm_param.h): 39 бит — VM_MIN_KERNEL_ADDRESS
+    /// 0xffffffdc00000000 .. VM_MAX_KERNEL_ADDRESS 0xfffffffbffffffff;
+    /// 42 бита — 0xfffffe0000000000 .. 0xfffffecfffffffff.
+    /// Значение 0xffffffcc080385b0 канонично выглядит указателем ядра, но лежит
+    /// ниже VM_MIN_KERNEL_ADDRESS: copyout паникует «kaddr not in kernel»
+    /// (@copyio.c:410) ещё до zone_element_bounds_check.
+    private static func isCopyWindowPointer(_ value: UInt64, bits: UInt32) -> Bool {
+        let canonical = canonicalPointer(value, bits: bits)
+        guard canonical != 0 else { return false }
+        if bits == 39 {
+            return canonical >= 0xffffffdc00000000 && canonical <= 0xfffffffbffffffff
+        }
+        if bits == 42 {
+            return canonical >= 0xfffffe0000000000 && canonical <= 0xfffffecfffffffff
+        }
+        return false
+    }
+
+    private static func canonicalPointer(_ value: UInt64, bits: UInt32) -> UInt64 {
+        guard bits == 39 || bits == 42 else { return 0 }
         let mask = (UInt64(1) << bits) - 1
         var canonical = value & mask
         if canonical & (UInt64(1) << (bits - 1)) != 0 {
             canonical |= ~mask
         }
+        return canonical
+    }
+
+    private static func isCanonicalKernelPointer(_ value: UInt64, bits: UInt32) -> Bool {
+        let canonical = canonicalPointer(value, bits: bits)
         let top = canonical >> 32
         if bits == 39 {
             return top >= 0xffffffc0 && top <= 0xfffffff0
         }
         return top >= 0xfffffc00 && top <= 0xfffffeff
+    }
+
+    /// Собирает объединённые диапазоны сегментов, которые остаются смэппленными.
+    /// Из них вычитаются дыры сегментов, PTEs которых XNU очищает после boot:
+    /// сегмент-контейнер (например __DATA) может покрывать размэппленный
+    /// __KLDDATA или __BOOTDATA, и чтение такого адреса паникует.
+    private static func buildMappedRanges(from images: [KernelImage], bits: UInt32) -> [MappedRange] {
+        func segmentRange(_ segment: Segment, _ image: KernelImage) -> MappedRange? {
+            guard segment.vmsize > 0, segment.vmaddr >= image.textVMAddr else { return nil }
+            let runtimeSegment = image.runtimeBase &+ (segment.vmaddr &- image.textVMAddr)
+            let start = canonicalPointer(runtimeSegment, bits: bits)
+            guard start != 0, isCopyWindowPointer(start, bits: bits),
+                  segment.vmsize <= UInt64.max - start else { return nil }
+            let end = start &+ segment.vmsize &- 1
+            guard isCopyWindowPointer(end, bits: bits) else { return nil }
+            return MappedRange(min: start, max: end)
+        }
+        func merge(_ list: [MappedRange]) -> [MappedRange] {
+            let sorted = list.sorted { $0.min < $1.min }
+            var merged: [MappedRange] = []
+            for range in sorted {
+                if let last = merged.last, range.min <= last.max + 1 {
+                    if range.max > last.max {
+                        merged[merged.count - 1] = MappedRange(min: last.min, max: range.max)
+                    }
+                } else {
+                    merged.append(range)
+                }
+            }
+            return merged
+        }
+        var ranges: [MappedRange] = []
+        var holes: [MappedRange] = []
+        for image in images {
+            for segment in image.segments {
+                guard let range = segmentRange(segment, image) else { continue }
+                if residentSegmentNames.contains(segment.name) {
+                    ranges.append(range)
+                } else {
+                    holes.append(range)
+                }
+            }
+        }
+        let mapped = merge(ranges)
+        let mergedHoles = merge(holes)
+        var result: [MappedRange] = []
+        for range in mapped {
+            var pieces = [range]
+            for hole in mergedHoles where hole.max >= range.min && hole.min <= range.max {
+                var remaining: [MappedRange] = []
+                for piece in pieces {
+                    if hole.max < piece.min || hole.min > piece.max {
+                        remaining.append(piece)
+                        continue
+                    }
+                    if hole.min > piece.min {
+                        remaining.append(MappedRange(min: piece.min, max: hole.min - 1))
+                    }
+                    if hole.max < piece.max {
+                        remaining.append(MappedRange(min: hole.max + 1, max: piece.max))
+                    }
+                }
+                pieces = remaining
+                if pieces.isEmpty { break }
+            }
+            result.append(contentsOf: pieces)
+        }
+        return result
+    }
+
+    /// Диапазон [address, address + length) целиком лежит в известном
+    /// смэппленном сегменте ядра или кекста. Чтение адресов вне этих диапазонов
+    /// (дыры KVA между zone map и образом ядра) через copyout даёт LLC bus error.
+    private static func isMappedKernelAddress(_ address: UInt64, length: Int) -> Bool {
+        guard length > 0, !mappedRanges.isEmpty, let bits = pointerBits() else { return false }
+        let start = canonicalPointer(address, bits: bits)
+        guard start != 0, isCopyWindowPointer(start, bits: bits) else { return false }
+        let size = UInt64(length)
+        guard size <= UInt64.max - start else { return false }
+        let end = start &+ size &- 1
+        guard isCopyWindowPointer(end, bits: bits) else { return false }
+        var low = 0
+        var high = mappedRanges.count - 1
+        while low <= high {
+            let mid = (low + high) / 2
+            let range = mappedRanges[mid]
+            if end < range.min {
+                high = mid - 1
+            } else if start > range.max {
+                low = mid + 1
+            } else {
+                return start >= range.min && end <= range.max
+            }
+        }
+        return false
+    }
+
+    // MARK: Безопасные чтения вне zone map
+
+    /// Кандидаты уже отфильтрованы по mappedRanges (резидентные сегменты
+    /// образа ядра), поэтому отдельный скан zone_info не нужен: он сам читал
+    /// мегабайты через kernel R/W и мог паниковать на guard-страницах.
+    private static func isZoneMapAddress(_ address: UInt64) -> Bool {
+        return !isMappedKernelAddress(address, length: 1)
     }
 
     // MARK: Образ Mach-O в памяти ядра (ядро или кекст из fileset)
@@ -832,22 +1019,50 @@ enum KernelTrustCache {
                 return nil
             }
             var images: [KernelImage] = [main]
-            for entry in main.filesetEntries {
+            // base указывает на Mach-O самого ядра (com.apple.kernel) в
+            // __PRELINK_TEXT; список LC_FILESET_ENTRY с кекстами лежит в
+            // заголовке kernelcache за 0x8000 байт до него (__TEXT контейнера).
+            var filesetSource = main
+            if main.filesetEntries.isEmpty, kernelBase > 0x8000 {
+                let containerBase = kernelBase &- 0x8000
+                if let container = KernelImage(identifier: "kc.container",
+                                               runtimeBase: containerBase, slide: slide),
+                   !container.filesetEntries.isEmpty,
+                   container.segments.contains(where: {
+                       $0.name == "__PRELINK_TEXT" && $0.vmaddr == main.textVMAddr
+                   }) {
+                    images.append(container)
+                    filesetSource = container
+                }
+            }
+            let bits: UInt32 = (kernelBase >> 40) == 0xffffff ? 39 : 42
+            KernelTrustCache.mappedRanges = KernelTrustCache.buildMappedRanges(from: images, bits: bits)
+            for entry in filesetSource.filesetEntries {
+                if entry.id == "com.apple.kernel" { continue }
                 let id = entry.id.lowercased()
-                let interesting = id.contains("amfi") || id.contains("mobilefileintegrity") ||
-                    id.contains("trust") || id.contains("kernel")
-                guard interesting else { continue }
+                guard id.contains("amfi") || id.contains("mobilefileintegrity") ||
+                    id.contains("trust") || id.contains("kernel") else { continue }
                 let runtime = entry.vmaddr &+ slide
+                // Заголовок кекста читаем только внутри заведомо смэппленного
+                // диапазона: иначе kernel R/W паникует на дыре KVA.
+                guard runtime != 0, KernelTrustCache.isKernelPointer(runtime),
+                      KernelTrustCache.isMappedKernelAddress(runtime, length: 32) else { continue }
                 if let image = KernelImage(identifier: entry.id, runtimeBase: runtime, slide: slide) {
                     images.append(image)
                 }
             }
-            details.append("образы ядра: \(images.map { $0.identifier }.joined(separator: ", "))")
+            let interesting = images.filter { image in
+                let id = image.identifier.lowercased()
+                return id.contains("amfi") || id.contains("mobilefileintegrity") ||
+                    id.contains("trust") || id.contains("kernel")
+            }
+            details.append("образы ядра: \(images.count), для поиска trust cache: \(interesting.map { $0.identifier }.joined(separator: ", "))")
             return images
         }
 
         init?(identifier: String, runtimeBase: UInt64, slide: UInt64) {
-            guard let header = KernelTrustCache.readBytes(runtimeBase, 32),
+            guard KernelTrustCache.isKernelPointer(runtimeBase),
+                  let header = KernelTrustCache.readBytes(runtimeBase, 32),
                   let magic = KernelTrustCache.le32(header, 0),
                   magic == 0xFEEDFACF,
                   let ncmds = KernelTrustCache.le32(header, 16),
@@ -933,14 +1148,16 @@ enum KernelTrustCache {
             }
             // 1. Строковая таблица: собираем смещения имён с trust и cache.
             var nameOffsets: [UInt32: String] = [:]
-            let chunkSize: UInt32 = 262_144
+            let chunkSize: UInt32 = 65_536
             var carry = Data()
             var carryStart: UInt32 = 0
             var consumed: UInt32 = 0
-            let scanLimit = min(symtab.strsize, 8 * 1024 * 1024)
-            while consumed < scanLimit, nameOffsets.count <= 512 {
+            let scanLimit = min(symtab.strsize, 256 * 1024)
+            while consumed < scanLimit, nameOffsets.count <= 512,
+                  !KernelTrustCache.discoveryExpired() {
                 let size = min(chunkSize, scanLimit - consumed)
                 guard let address = runtimeAddress(forFileOffset: UInt64(symtab.stroff + consumed)),
+                      KernelTrustCache.isMappedKernelAddress(address, length: Int(size)),
                       let chunk = KernelTrustCache.readBytes(address, Int(size)) else { break }
                 let combined = carry + chunk
                 let bytes = [UInt8](combined)
@@ -974,10 +1191,12 @@ enum KernelTrustCache {
             var result: [(name: String, address: UInt64)] = []
             let entriesPerChunk = 2048
             var symbolIndex: UInt32 = 0
-            while symbolIndex < symtab.nsyms, result.count <= 64 {
+            while symbolIndex < symtab.nsyms, result.count <= 64,
+                  !KernelTrustCache.discoveryExpired() {
                 let batch = min(UInt32(entriesPerChunk), symtab.nsyms - symbolIndex)
                 let offset = UInt64(symtab.symoff) + UInt64(symbolIndex) * 16
                 guard let address = runtimeAddress(forFileOffset: offset),
+                      KernelTrustCache.isMappedKernelAddress(address, length: Int(batch) * 16),
                       let chunk = KernelTrustCache.readBytes(address, Int(batch) * 16) else { break }
                 for index in 0..<Int(batch) {
                     let base = index * 16
@@ -1001,20 +1220,25 @@ enum KernelTrustCache {
 
         func scanDataSegmentPointers(details: inout [String]) -> Header? {
             let wanted: Set<String> = ["__DATA_CONST", "__DATA", "__DATA_DIRTY"]
-            for segment in segments where wanted.contains(segment.name) {
-                let scanBytes = min(segment.vmsize, 4 * 1024 * 1024)
+            for segment in segments where wanted.contains(segment.name) &&
+                segment.vmaddr >= textVMAddr && !KernelTrustCache.discoveryExpired() {
+                let scanBytes = min(segment.vmsize, 384 * 1024)
                 guard scanBytes >= 8 else { continue }
                 let runtimeSegment = runtimeBase &+ (segment.vmaddr &- textVMAddr)
                 var candidatePointers = Set<UInt64>()
-                let chunkSize = 512 * 1024
+                let chunkSize = 64 * 1024
                 var scanned: UInt64 = 0
-                while scanned < scanBytes, candidatePointers.count <= 1024 {
+                while scanned < scanBytes, candidatePointers.count <= 1024,
+                      !KernelTrustCache.discoveryExpired() {
                     let size = Int(min(UInt64(chunkSize), scanBytes - scanned))
-                    guard let chunk = KernelTrustCache.readBytes(runtimeSegment + scanned, size) else { break }
+                    let address = runtimeSegment + scanned
+                    guard KernelTrustCache.isMappedKernelAddress(address, length: size),
+                          let chunk = KernelTrustCache.readBytes(address, size) else { break }
                     let words = size / 8
                     for word in 0..<words {
                         guard let raw = KernelTrustCache.le64(chunk, word * 8) else { continue }
-                        if KernelTrustCache.isKernelPointer(raw) {
+                        if KernelTrustCache.isKernelPointer(raw),
+                           KernelTrustCache.isMappedKernelAddress(raw, length: KernelTrustCache.headerSize) {
                             candidatePointers.insert(raw)
                             if candidatePointers.count > 1024 { break }
                         }

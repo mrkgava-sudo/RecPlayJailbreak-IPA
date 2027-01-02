@@ -27,12 +27,23 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         let mainController = MainController(jailbreakManager: manager)
         let navigation = UINavigationController(rootViewController: mainController)
+        navigation.view.backgroundColor = RPTheme.background
+        navigation.navigationBar.tintColor = RPTheme.accent
 
         let window = UIWindow(windowScene: windowScene)
+        window.backgroundColor = RPTheme.background
         window.rootViewController = navigation
         window.makeKeyAndVisible()
         self.window = window
         appDelegate?.window = window
+    }
+
+    /// При уходе в фон и при переключении приложения (app switcher, Control
+    /// Center, запуск Sileo/респринг) заранее останавливаем Terminus: если
+    /// процесс завершат до sceneDidEnterBackground, сокет-носитель не закроется
+    /// с изменённой очередью ядра и не вызовет панику sbflush.
+    func sceneWillResignActive(_ scene: UIScene) {
+        appDelegate?.performBackgroundKernelCleanup()
     }
 
     /// В scene lifecycle именно этот метод вызывается при сворачивании приложения —
