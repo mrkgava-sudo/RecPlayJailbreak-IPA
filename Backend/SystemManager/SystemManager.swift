@@ -544,11 +544,18 @@ enum KernelTrustCache {
     /// сегментам данных ядра читает мегабайты через kernel R/W и медленный,
     /// поэтому повторные добавления в рамках одного запуска его не повторяют.
     private static var cachedHeaderAddress: UInt64 = 0
+    private static var operationDeadline: CFAbsoluteTime = 0
+
+    private static func operationExpired() -> Bool {
+        return operationDeadline > 0 && CFAbsoluteTimeGetCurrent() >= operationDeadline
+    }
 
     private static func perform(binaries: [(name: String, path: String)],
                                 write: Bool) -> TrustReport {
         operationLock.lock()
         defer { operationLock.unlock() }
+        operationDeadline = CFAbsoluteTimeGetCurrent() + 8.0
+        defer { operationDeadline = 0 }
         var details: [String] = []
         guard RPJKrwIsReady() else {
             return TrustReport(success: false, added: [], alreadyPresent: [],
@@ -557,7 +564,7 @@ enum KernelTrustCache {
         var parsed: [(name: String, cdhash: Data)] = []
         var failures: [String] = []
         for item in binaries {
-            let result = BinaryCodeSignature.inspect(binaryAt: item.path)
+            let result = autoreleasepool { BinaryCodeSignature.inspect(binaryAt: item.path) }
             if let info = result.info {
                 parsed.append((item.name, info.cdhash20))
                 details.append("\(item.name): cdhash \(hexString(info.cdhash20)) (\(info.identifier))")
@@ -586,14 +593,46 @@ enum KernelTrustCache {
             cachedHeaderAddress = found.address
             header = found
         }
-        guard let existing = readExistingCdhashes(header, details: &details) else {
+        // Читаем таблицу порциями и сразу сравниваем с нужными cdhash — без
+        // Set<Data> на сотни тысяч записей (экономия памяти и меньше риск jetsam).
+        var present: [String] = []
+        var missing: [(name: String, cdhash: Data)] = []
+        var foundFlags = [Bool](repeating: false, count: parsed.count)
+        let tableStart = header.address + UInt64(headerSize)
+        let totalEntries = Int(header.numEntries)
+        let chunkEntries = 512
+        var entryIndexBase = 0
+        var readFailed = false
+        while entryIndexBase < totalEntries {
+            if operationExpired() {
+                readFailed = true
+                break
+            }
+            let batch = min(chunkEntries, totalEntries - entryIndexBase)
+            let address = tableStart + UInt64(entryIndexBase * header.entrySize)
+            guard isMappedKernelAddress(address, length: batch * header.entrySize),
+                  let chunk = readBytes(address, batch * header.entrySize) else {
+                readFailed = true
+                break
+            }
+            for entryOffset in 0..<batch {
+                let start = entryOffset * header.entrySize
+                for (targetIndex, item) in parsed.enumerated() where !foundFlags[targetIndex] {
+                    if item.cdhash.count >= cdhashLength,
+                       chunk[chunk.startIndex + start..<chunk.startIndex + start + cdhashLength]
+                            .elementsEqual(item.cdhash.prefix(cdhashLength)) {
+                        foundFlags[targetIndex] = true
+                    }
+                }
+            }
+            entryIndexBase += batch
+        }
+        guard !readFailed else {
             return TrustReport(success: false, added: [], alreadyPresent: [],
                                error: "не удалось прочитать таблицу trust cache ядра", details: details)
         }
-        var present: [String] = []
-        var missing: [(name: String, cdhash: Data)] = []
-        for item in parsed {
-            if existing.contains(item.cdhash) {
+        for (index, item) in parsed.enumerated() {
+            if foundFlags[index] {
                 present.append(item.name)
             } else {
                 missing.append(item)
@@ -608,7 +647,6 @@ enum KernelTrustCache {
         }
 
         // Хвост после последней записи должен быть проверенно нулевым.
-        let tableStart = header.address + UInt64(headerSize)
         let usedEnd = tableStart + UInt64(header.numEntries) * UInt64(header.entrySize)
         let needed = missing.count * header.entrySize
         guard isMappedKernelAddress(usedEnd, length: needed),
