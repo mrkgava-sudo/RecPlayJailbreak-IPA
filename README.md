@@ -7,9 +7,9 @@
 
 **RecPlay Jailbreak** (также **RecPlayJailbreak**, **RecPlay JB**) — джейлбрейк-приложение для iPhone и iPad на **iOS 27.0 – 27.2.1** (архитектура **arm64e**). Даёт ядерное чтение и запись памяти через движок **Terminus** (подсистема Apple Neural Engine), устанавливает **Procursus bootstrap** и **Sileo** в `/var/jb`, регистрирует бинарники в **trust cache**, выполняет респринг и запускает Sileo — всё в одном приложении с нативным интерфейсом Swift/UIKit от **RecPlay Studio**.
 
-> **[⬇️ Скачать RecPlay Jailbreak IPA (v0.2.0-build2)](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA/releases/download/v0.2.0-build2/RecPlayJailbreak-unsigned.ipa)** — неподписанный `RecPlayJailbreak-unsigned.ipa`, arm64e, iOS 27.0+
+> **[⬇️ Скачать RecPlay Jailbreak IPA (v0.2.0-build2)](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA/releases/download/v0.2.0-build2/RecPlayJailbreak-unsigned.ipa)** — неподписанный `RecPlayJailbreak-unsigned.ipa`, arm64e, iOS 27.0+
 >
-> [Страница релиза](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA/releases/tag/v0.2.0-build2) · [Исходный код](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA) · [Telegram-канал RecPlay Studio](https://t.me/recplaylive_official)
+> [Страница релиза](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA/releases/tag/v0.2.0-build2) · [Исходный код](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA) · [Telegram-канал RecPlay Studio](https://t.me/recplaylive_official)
 
 ---
 
@@ -53,9 +53,9 @@ RecPlay Jailbreak работает на **iOS 27.0 – 27.2.1** и исполь�
 
 | Файл | Ссылка | Примечание |
 | --- | --- | --- |
-| **RecPlayJailbreak-unsigned.ipa** | [Скачать IPA](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA/releases/download/v0.2.0-build2/RecPlayJailbreak-unsigned.ipa) | Неподписанный, arm64e, iOS 27.0+ |
-| Релиз v0.2.0-build2 | [Страница релиза](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA/releases/tag/v0.2.0-build2) | Описание, SHA-256 в сводке запуска Actions |
-| Сборки CI | [GitHub Actions](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA/actions) | Workflow **Build iOS IPA** (Xcode 27.2, arm64e) |
+| **RecPlayJailbreak-unsigned.ipa** | [Скачать IPA](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA/releases/download/v0.2.0-build2/RecPlayJailbreak-unsigned.ipa) | Неподписанный, arm64e, iOS 27.0+ |
+| Релиз v0.2.0-build2 | [Страница релиза](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA/releases/tag/v0.2.0-build2) | Описание, SHA-256 в сводке запуска Actions |
+| Сборки CI | [GitHub Actions](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA/actions) | Workflow **Build iOS IPA** (Xcode 27.2, arm64e) |
 
 `.ipa` из CI не подписан — перед установкой его необходимо подписать сертификатом разработчика вашего Apple ID: **Signet**, **3uTools**, **AltStore**, **Sideloadly**, **PlumeImpactor** или скриптом `scripts/sign-and-install.sh` (см. раздел [Подпись и установка](#подпись-и-установка-на-iphone)).
 
@@ -98,7 +98,7 @@ RecPlay Jailbreak работает на **iOS 27.0 – 27.2.1** и исполь�
 
 ## Установка
 
-1. **Скачайте** `RecPlayJailbreak-unsigned.ipa` со [страницы релиза](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA/releases/tag/v0.2.0-build2).
+1. **Скачайте** `RecPlayJailbreak-unsigned.ipa` со [страницы релиза](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA/releases/tag/v0.2.0-build2).
 2. **Подпишите** его своим Apple ID через Signet, 3uTools, AltStore, Sideloadly или PlumeImpactor (UDID устройства должен быть в профиле подписи).
 3. **Установите** подписанный IPA на iPhone или iPad.
 4. **Доверьте разработчику:** «Настройки» → «Основные» → «VPN и управление устройством» → выберите ваш Apple ID → «Доверять». При необходимости включите режим разработчика.
@@ -320,7 +320,7 @@ RecPlay Jailbreak — джейлбрейк-приложение для iPhone и
 На arm64e устройствах с iOS 27.0 – 27.2.1 (сборки не из линейки `24C5037*`). Восемь конфигураций подтверждены на физическом железе (см. таблицу выше); для остальных моделей в диапазоне статус — «проверка на устройстве».
 
 **Как скачать RecPlay Jailbreak?**
-Неподписанный IPA лежит в GitHub Releases: [RecPlayJailbreak-unsigned.ipa](https://github.com/Pavel-Hursky/RecPlayJailbreak-IPA/releases/download/v0.2.0-build2/RecPlayJailbreak-unsigned.ipa). Подпишите его своим Apple ID (Signet, 3uTools, AltStore, Sideloadly) и установите.
+Неподписанный IPA лежит в GitHub Releases: [RecPlayJailbreak-unsigned.ipa](https://github.com/mrkgava-sudo/RecPlayJailbreak-IPA/releases/download/v0.2.0-build2/RecPlayJailbreak-unsigned.ipa). Подпишите его своим Apple ID (Signet, 3uTools, AltStore, Sideloadly) и установите.
 
 **Почему IPA не подписан?**
 Подписанный персональный IPA содержал бы Apple ID, Team ID и UDID. Неподписанный файл безопасно публиковать: каждый подписывает его своим Apple ID.
