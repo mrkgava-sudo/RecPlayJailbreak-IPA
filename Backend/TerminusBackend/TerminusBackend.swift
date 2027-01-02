@@ -215,6 +215,13 @@ final class TerminusBackendImpl: TerminusBackend {
             let base = self.bridge.kernelBase()
             let slide = self.bridge.kernelSlide()
             self.emitLog(String(format: "KRW SELFTEST PASS: base=0x%llx slide=0x%llx (Mach-O MH_MAGIC_64 прочитан через ядро)", base, slide))
+            // SPTM (iOS 27, arm64e: iPhone и iPad): в самом конце инициализации —
+            // извлечение прошивки SPTM из памяти ядра и сводка по таблицам
+            // страниц. Модуль только читает ядро, поэтому его сбой не влияет
+            // на результат сессии.
+            SPTMBypass.runAfterKernelReady { [weak self] line in
+                self?.emitLog(line)
+            }
             diagnostics.endDiagnosticSession(id: sessionID, outcome: String(format: "success kernel_base=0x%llx kaslr_slide=0x%llx", base, slide))
             DispatchQueue.main.async { completion(true) }
         }
